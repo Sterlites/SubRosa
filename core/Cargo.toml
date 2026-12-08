@@ -1,0 +1,51 @@
+[package]
+name = "legal-privacy-shield-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Legal Privacy Shield v5 local-first Rust core with Native Messaging IPC, SQLCipher vault, and hybrid PII/OCR engine"
+
+[lib]
+name = "legal_privacy_shield_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "legal-privacy-shield-host"
+path = "src/main.rs"
+
+[dependencies]
+aho-corasick = "1.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+lru = "0.12"
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["load-dynamic", "ndarray"] }
+pdfium-render = "0.8"
+rand = "0.8"
+regex = "1.11"
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+] }
+
+[dev-dependencies]
+proptest = "1.6"
+tempfile = "3.14"
