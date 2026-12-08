@@ -162,11 +162,32 @@ impl PiiPipeline {
 
         let mut resolved = resolve_overlaps_confidence_then_length(candidates);
 
-        // Assign vault tokens for all primary resolved spans first so multi-token PERSON entries
-        // are present in the vault before single-token PERSON coreference runs.
-        let mut span_tokens: Vec<(DetectedSpan, String)> = Vec::with_capacity(resolved.len());
-        for span in resolved.drain(..) {
+        // Register multi-token PERSON and non-PERSON spans first so single-token PERSON spans
+        // (e.g., "Sharma" from "Dear Mr. Sharma,") coreference to existing multi-token PERSON
+        // entries instead of minting a duplicate token.
+        let (single_person_spans, primary_spans): (Vec<DetectedSpan>, Vec<DetectedSpan>) = resolved
+            .drain(..)
+            .partition(|s| s.entity_type == "PERSON" && s.text.split_whitespace().count() == 1);
+
+        let mut span_tokens: Vec<(DetectedSpan, String)> =
+            Vec::with_capacity(primary_spans.len() + single_person_spans.len());
+        for span in primary_spans {
             let token = vault.get_or_create_token(session_id, &span.entity_type, &span.text)?;
+            span_tokens.push((span, token));
+        }
+
+        let person_entries_for_primary = vault.list_person_entries(session_id)?;
+        let coref_map = build_person_coref_map(&person_entries_for_primary);
+        for span in single_person_spans {
+            let clean_key = span
+                .text
+                .trim_matches(|c: char| !c.is_alphabetic())
+                .to_lowercase();
+            let token = if let Some(Some(existing_token)) = coref_map.get(&clean_key) {
+                existing_token.clone()
+            } else {
+                vault.get_or_create_token(session_id, &span.entity_type, &span.text)?
+            };
             span_tokens.push((span, token));
         }
 
@@ -305,15 +326,7 @@ fn resolve_overlaps_confidence_then_length(mut spans: Vec<DetectedSpan>) -> Vec<
     accepted
 }
 
-fn detect_single_token_person_coreference(
-    text: &str,
-    person_entries: &[(String, String)],
-    skip_ranges: &[(usize, usize)],
-    existing_spans: &[(DetectedSpan, String)],
-    vault: &VaultDb,
-    session_id: &str,
-) -> Vec<(DetectedSpan, String)> {
-    // Map unique surname/given-name tokens from multi-token PERSON entries -> canonical token.
+fn build_person_coref_map(person_entries: &[(String, String)]) -> HashMap<String, Option<String>> {
     let mut name_part_to_token: HashMap<String, Option<String>> = HashMap::new();
     for (token, full_name) in person_entries {
         let parts: Vec<&str> = full_name.split_whitespace().collect();
@@ -337,6 +350,18 @@ fn detect_single_token_person_coreference(
                 .or_insert_with(|| Some(token.clone()));
         }
     }
+    name_part_to_token
+}
+
+fn detect_single_token_person_coreference(
+    text: &str,
+    person_entries: &[(String, String)],
+    skip_ranges: &[(usize, usize)],
+    existing_spans: &[(DetectedSpan, String)],
+    vault: &VaultDb,
+    session_id: &str,
+) -> Vec<(DetectedSpan, String)> {
+    let name_part_to_token = build_person_coref_map(person_entries);
 
     let mut out = Vec::new();
     for caps in RE_SINGLE_PERSON_REF.captures_iter(text) {

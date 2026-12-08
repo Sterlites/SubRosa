@@ -120,7 +120,7 @@ static RE_HONORIFIC_PERSON: LazyLock<Regex> = LazyLock::new(|| {
 
 static RE_LEGAL_ORG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\b([A-Z][A-Za-z0-9&.'\-]+(?:\s+[A-Z][A-Za-z0-9&.'\-]+){0,4}\s+(?:LLP|Pvt\.?\s*Ltd\.?|Private\s+Limited|Limited|Ltd\.?|Inc\.?|Corp\.?|Corporation|Associates|Chambers|Partners|Holdings|Technologies|Bank))\b",
+        r"\b([A-Z][A-Za-z0-9&.'\-]+(?:\s+[A-Z][A-Za-z0-9&.'\-]+){0,4}\s+(?:LLP\b|Pvt\.?\s*Ltd\.?|Private\s+Limited\b|Limited\b|Ltd\.?|Inc\.?|Corp\.?|Corporation\b|Associates\b|Chambers\b|Partners\b|Holdings\b|Technologies\b|Bank\b))",
     )
     .expect("valid legal org regex")
 });
