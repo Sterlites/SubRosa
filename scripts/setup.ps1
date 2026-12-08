@@ -33,24 +33,131 @@ New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 New-Item -ItemType Directory -Force -Path $ModelsDir | Out-Null
 
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-& icacls $DataDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)F" "SYSTEM:(OI)(CI)F" | Out-Null
+& icacls $DataDir /inheritance:r /remove "*S-1-5-32-545" /remove "*S-1-5-11" /remove "*S-1-5-32-544" /remove "*S-1-1-0" /grant:r "${CurrentUser}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "Failed to apply strict NTFS ACLs to $DataDir (icacls exit code $LASTEXITCODE)"
 }
 
 Write-Host "[2/4] Generating or loading deterministic RSA-2048 Extension keypair..."
-$rsa = [System.Security.Cryptography.RSA]::Create(2048)
-try {
-    if (Test-Path $KeyFilePath) {
-        $pkcs8Bytes = [System.IO.File]::ReadAllBytes($KeyFilePath)
-        $bytesRead = 0
-        $rsa.ImportPkcs8PrivateKey($pkcs8Bytes, [ref]$bytesRead)
+
+function ConvertTo-DerLength {
+    param([int]$Length)
+    if ($Length -lt 0x80) {
+        return ,([byte[]]@([byte]$Length))
+    } elseif ($Length -le 0xFF) {
+        return ,([byte[]]@(0x81, [byte]$Length))
     } else {
-        $pkcs8Bytes = $rsa.ExportPkcs8PrivateKey()
-        [System.IO.File]::WriteAllBytes($KeyFilePath, $pkcs8Bytes)
+        return ,([byte[]]@(0x82, [byte](($Length -shr 8) -band 0xFF), [byte]($Length -band 0xFF)))
+    }
+}
+
+function ConvertTo-DerInteger {
+    param([byte[]]$UnsignedBigEndian)
+    [byte[]]$bytes = $UnsignedBigEndian
+    $offset = 0
+    while ($offset -lt ($bytes.Length - 1) -and $bytes[$offset] -eq 0) {
+        $offset++
+    }
+    if ($offset -gt 0) {
+        $trimmed = New-Object byte[] ($bytes.Length - $offset)
+        [Array]::Copy($bytes, $offset, $trimmed, 0, $trimmed.Length)
+        [byte[]]$bytes = $trimmed
+    }
+    if (($bytes[0] -band 0x80) -ne 0) {
+        $padded = New-Object byte[] ($bytes.Length + 1)
+        $padded[0] = 0x00
+        [Array]::Copy($bytes, 0, $padded, 1, $bytes.Length)
+        [byte[]]$bytes = $padded
+    }
+    [byte[]]$lenBytes = ConvertTo-DerLength -Length $bytes.Length
+    $out = New-Object byte[] (1 + $lenBytes.Length + $bytes.Length)
+    $out[0] = 0x02
+    [Array]::Copy($lenBytes, 0, $out, 1, $lenBytes.Length)
+    [Array]::Copy($bytes, 0, $out, 1 + $lenBytes.Length, $bytes.Length)
+    return ,([byte[]]$out)
+}
+
+function Get-RsaSpkiDer {
+    param([System.Security.Cryptography.RSA]$RsaInstance)
+    if ($RsaInstance.PSObject.Methods["ExportSubjectPublicKeyInfo"]) {
+        return ,([byte[]]$RsaInstance.ExportSubjectPublicKeyInfo())
     }
 
-    $spkiDer = $rsa.ExportSubjectPublicKeyInfo()
+    $pubParams = $RsaInstance.ExportParameters($false)
+    [byte[]]$modDer = ConvertTo-DerInteger -UnsignedBigEndian $pubParams.Modulus
+    [byte[]]$expDer = ConvertTo-DerInteger -UnsignedBigEndian $pubParams.Exponent
+
+    [byte[]]$pubSeqLenBytes = ConvertTo-DerLength -Length ($modDer.Length + $expDer.Length)
+    $pubSeq = New-Object byte[] (1 + $pubSeqLenBytes.Length + $modDer.Length + $expDer.Length)
+    $pubSeq[0] = 0x30
+    [Array]::Copy($pubSeqLenBytes, 0, $pubSeq, 1, $pubSeqLenBytes.Length)
+    [Array]::Copy($modDer, 0, $pubSeq, 1 + $pubSeqLenBytes.Length, $modDer.Length)
+    [Array]::Copy($expDer, 0, $pubSeq, 1 + $pubSeqLenBytes.Length + $modDer.Length, $expDer.Length)
+
+    [byte[]]$bitLenBytes = ConvertTo-DerLength -Length (1 + $pubSeq.Length)
+    $bitString = New-Object byte[] (1 + $bitLenBytes.Length + 1 + $pubSeq.Length)
+    $bitString[0] = 0x03
+    [Array]::Copy($bitLenBytes, 0, $bitString, 1, $bitLenBytes.Length)
+    $bitString[1 + $bitLenBytes.Length] = 0x00
+    [Array]::Copy($pubSeq, 0, $bitString, 1 + $bitLenBytes.Length + 1, $pubSeq.Length)
+
+    # AlgorithmIdentifier for rsaEncryption (1.2.840.113549.1.1.1) + NULL
+    [byte[]]$algId = [byte[]]@(0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00)
+
+    [byte[]]$spkiLenBytes = ConvertTo-DerLength -Length ($algId.Length + $bitString.Length)
+    $spki = New-Object byte[] (1 + $spkiLenBytes.Length + $algId.Length + $bitString.Length)
+    $spki[0] = 0x30
+    [Array]::Copy($spkiLenBytes, 0, $spki, 1, $spkiLenBytes.Length)
+    [Array]::Copy($algId, 0, $spki, 1 + $spkiLenBytes.Length, $algId.Length)
+    [Array]::Copy($bitString, 0, $spki, 1 + $spkiLenBytes.Length + $algId.Length, $bitString.Length)
+    return ,([byte[]]$spki)
+}
+
+$rsa = $null
+$cngKey = $null
+try {
+    $probeRsa = [System.Security.Cryptography.RSA]::Create(2048)
+    $hasModernPkcs8 = $null -ne $probeRsa.PSObject.Methods["ExportPkcs8PrivateKey"]
+
+    if ($hasModernPkcs8) {
+        $rsa = $probeRsa
+        if (Test-Path $KeyFilePath) {
+            $pkcs8Bytes = [System.IO.File]::ReadAllBytes($KeyFilePath)
+            $bytesRead = 0
+            $rsa.ImportPkcs8PrivateKey($pkcs8Bytes, [ref]$bytesRead)
+        } else {
+            $pkcs8Bytes = $rsa.ExportPkcs8PrivateKey()
+            [System.IO.File]::WriteAllBytes($KeyFilePath, $pkcs8Bytes)
+        }
+    } else {
+        $probeRsa.Dispose()
+        if (Test-Path $KeyFilePath) {
+            $pkcs8Bytes = [System.IO.File]::ReadAllBytes($KeyFilePath)
+            $cngKey = [System.Security.Cryptography.CngKey]::Import(
+                $pkcs8Bytes,
+                [System.Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob
+            )
+        } else {
+            $creationParams = New-Object System.Security.Cryptography.CngKeyCreationParameters
+            $creationParams.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
+            $keySizeProp = New-Object System.Security.Cryptography.CngProperty(
+                "Length",
+                [System.BitConverter]::GetBytes([int]2048),
+                [System.Security.Cryptography.CngPropertyOptions]::None
+            )
+            $creationParams.Parameters.Add($keySizeProp)
+            $cngKey = [System.Security.Cryptography.CngKey]::Create(
+                [System.Security.Cryptography.CngAlgorithm]::Rsa,
+                [NullString]::Value,
+                $creationParams
+            )
+            $pkcs8Bytes = $cngKey.Export([System.Security.Cryptography.CngKeyBlobFormat]::Pkcs8PrivateBlob)
+            [System.IO.File]::WriteAllBytes($KeyFilePath, $pkcs8Bytes)
+        }
+        $rsa = New-Object System.Security.Cryptography.RSACng($cngKey)
+    }
+
+    $spkiDer = Get-RsaSpkiDer -RsaInstance $rsa
     $publicKeyBase64 = [System.Convert]::ToBase64String($spkiDer)
 
     # Derive deterministic Chromium Extension ID from first 16 bytes of SHA-256(SPKI DER),
@@ -72,7 +179,8 @@ try {
     }
     $ExtensionId = $idChars.ToString()
 } finally {
-    $rsa.Dispose()
+    if ($null -ne $rsa) { $rsa.Dispose() }
+    if ($null -ne $cngKey) { $cngKey.Dispose() }
 }
 
 Write-Host "    Deterministic Extension ID: $ExtensionId"
