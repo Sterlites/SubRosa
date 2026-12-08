@@ -1,0 +1,38 @@
+# Rust build artifacts
+target/
+Cargo.lock.bak
+**/*.rs.bk
+
+# Node / Extension build artifacts
+node_modules/
+dist/
+extension/dist/
+extension/manifest.json
+.vite/
+coverage/
+
+# Runtime data, encrypted vaults, keys, and ML models
+data/
+models/
+*.dpapi
+*.db
+*.db-wal
+*.db-shm
+*.onnx
+*.dll
+*.so
+*.dylib
+
+# Generated credentials / local keys
+*.pem
+*.key
+.env
+.env.*
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
