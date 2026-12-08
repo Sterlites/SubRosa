@@ -1,8 +1,9 @@
-import { bytesToBase64 } from "../shared/chunking.js";
+import { base64ToBytes, bytesToBase64 } from "../shared/chunking.js";
 import type {
   AnonymizeResult,
   AssistantDeltaEvent,
   DroppedFileEvent,
+  DroppedFilesEvent,
   HandoffMode,
   RequestEnvelope,
   RequestPayload,
@@ -11,15 +12,38 @@ import type {
   ThreadTurn,
   VaultEntryDto,
 } from "../shared/types.js";
+import {
+  combineFileAnonymizeResults,
+  isSupportedDocumentFile,
+  isTextDocument,
+  type NamedAnonymizeResult,
+} from "./batch.js";
 import { LiveMirrorController } from "./mirror.js";
 
 const SESSION_ID = "default-legal-case";
 const mirrorController = new LiveMirrorController();
+const utf8Decoder = new TextDecoder();
+
+interface BatchProgressContext {
+  index: number;
+  total: number;
+  filename: string;
+}
+
+interface QueuedFilePayload {
+  filename: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}
 
 let currentMaskedText = "";
 let currentEntities: AnonymizeResult["entities"] = [];
 let latestCheckpointId: string | null = null;
 let reviewMode: "pills" | "text" = "pills";
+let activeBatchContext: BatchProgressContext | null = null;
+let progressHideTimer: number | null = null;
+let toastHideTimer: number | null = null;
+let runtimeMessageListener: ((message: unknown) => void) | null = null;
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -27,11 +51,19 @@ function byId<T extends HTMLElement>(id: string): T {
   return el as T;
 }
 
-function showToast(message: string): void {
+function showToast(message: string, isError = false): void {
   const toast = byId<HTMLDivElement>("toast");
+  if (toastHideTimer !== null) {
+    window.clearTimeout(toastHideTimer);
+    toastHideTimer = null;
+  }
   toast.textContent = message;
+  toast.classList.toggle("toast-error", isError);
   toast.classList.remove("hidden");
-  window.setTimeout(() => toast.classList.add("hidden"), 2800);
+  toastHideTimer = window.setTimeout(() => {
+    toast.classList.add("hidden");
+    toastHideTimer = null;
+  }, isError ? 6000 : 2800);
 }
 
 async function sendNative(payload: RequestPayload): Promise<ResponseEnvelope> {
@@ -64,20 +96,66 @@ async function sendToActiveTab<T = unknown>(message: Record<string, unknown>): P
   return (await chrome.tabs.sendMessage(tabId, message)) as T;
 }
 
-function updateProgress(event: StreamEvent): void {
+function showProgress(labelText: string, percent: number, autoHide = false): void {
   const box = byId<HTMLDivElement>("progress-box");
   const label = byId<HTMLSpanElement>("progress-label");
   const pct = byId<HTMLSpanElement>("progress-percent");
   const fill = byId<HTMLDivElement>("progress-fill");
 
-  box.classList.remove("hidden");
-  label.textContent = event.message;
-  pct.textContent = `${event.percent}%`;
-  fill.style.width = `${event.percent}%`;
-
-  if (event.stage === "complete") {
-    window.setTimeout(() => box.classList.add("hidden"), 1500);
+  if (progressHideTimer !== null) {
+    window.clearTimeout(progressHideTimer);
+    progressHideTimer = null;
   }
+
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  box.classList.remove("hidden", "progress-error");
+  label.textContent = labelText;
+  pct.textContent = `${clamped}%`;
+  fill.style.width = `${clamped}%`;
+
+  if (autoHide) {
+    progressHideTimer = window.setTimeout(() => {
+      box.classList.add("hidden");
+      progressHideTimer = null;
+    }, 1500);
+  }
+}
+
+export function failProgress(errorMessage: string): void {
+  const box = byId<HTMLDivElement>("progress-box");
+  const label = byId<HTMLSpanElement>("progress-label");
+  const pct = byId<HTMLSpanElement>("progress-percent");
+  const fill = byId<HTMLDivElement>("progress-fill");
+
+  if (progressHideTimer !== null) {
+    window.clearTimeout(progressHideTimer);
+    progressHideTimer = null;
+  }
+
+  box.classList.remove("hidden");
+  box.classList.add("progress-error");
+  label.textContent = errorMessage;
+  pct.textContent = "Failed";
+  fill.style.width = "100%";
+  showToast(errorMessage, true);
+}
+
+function updateProgress(event: StreamEvent): void {
+  if (activeBatchContext) {
+    const { index, total, filename } = activeBatchContext;
+    const prefix = `File ${index} of ${total}: ${filename}`;
+    const labelText = event.message ? `${prefix} — ${event.message}` : prefix;
+    const overallPercent =
+      total > 1 ? (((index - 1) + event.percent / 100) / total) * 100 : event.percent;
+    showProgress(
+      labelText,
+      overallPercent,
+      total === 1 && event.stage === "complete"
+    );
+    return;
+  }
+
+  showProgress(event.message, event.percent, event.stage === "complete");
 }
 
 function renderMaskedReview(): void {
@@ -159,32 +237,106 @@ function applyAnonymizeResult(res: AnonymizeResult): void {
   renderMaskedReview();
 }
 
-async function handleFilePayload(filename: string, mimeType: string, base64: string): Promise<void> {
+export async function processFileBatch(files: QueuedFilePayload[]): Promise<void> {
+  if (files.length === 0) return;
+
   const includeNote = byId<HTMLInputElement>("ai-token-note-toggle").checked;
+  const results: NamedAnonymizeResult[] = [];
+  let activeFileIndex = 0;
+  let activeFilename = files[0]!.filename;
+
   try {
-    if (mimeType === "text/plain" || filename.toLowerCase().endsWith(".txt")) {
-      const decoded = atob(base64);
-      const resp = await sendNative({
-        action: "anonymize_text",
-        params: { text: decoded, include_ai_token_note: includeNote },
-      });
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i]!;
+      activeFileIndex = i + 1;
+      activeFilename = file.filename;
+      activeBatchContext = {
+        index: activeFileIndex,
+        total: files.length,
+        filename: file.filename,
+      };
+      showProgress(
+        `File ${activeFileIndex} of ${files.length}: ${file.filename}`,
+        (i / files.length) * 100,
+        false
+      );
+
+      const includeNoteForFile = includeNote && results.length === 0;
+      const resp = isTextDocument(file)
+        ? await sendNative({
+            action: "anonymize_text",
+            params: {
+              text: utf8Decoder.decode(file.bytes),
+              include_ai_token_note: includeNoteForFile,
+            },
+          })
+        : await sendNative({
+            action: "anonymize_pdf",
+            params: {
+              filename: file.filename,
+              pdf_base64: bytesToBase64(file.bytes),
+              include_ai_token_note: includeNoteForFile,
+            },
+          });
+
       if (resp.data?.type === "anonymized") {
-        applyAnonymizeResult(resp.data.value);
-      }
-    } else {
-      const resp = await sendNative({
-        action: "anonymize_pdf",
-        params: { filename, pdf_base64: base64, include_ai_token_note: includeNote },
-      });
-      if (resp.data?.type === "anonymized") {
-        applyAnonymizeResult(resp.data.value);
+        results.push({ filename: file.filename, result: resp.data.value });
       }
     }
+
+    activeBatchContext = null;
+    if (results.length > 0) {
+      applyAnonymizeResult(combineFileAnonymizeResults(results));
+    }
     await refreshVault();
-    showToast(`Sanitized ${filename}`);
+
+    const summary =
+      files.length > 1
+        ? `Sanitized ${files.length} files`
+        : `Sanitized ${files[0]!.filename}`;
+    showProgress(summary, 100, true);
+    showToast(summary);
   } catch (err) {
-    showToast(err instanceof Error ? err.message : String(err));
+    activeBatchContext = null;
+    if (results.length > 0) {
+      applyAnonymizeResult(combineFileAnonymizeResults(results));
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const errorMsg =
+      files.length > 1
+        ? `File ${activeFileIndex} of ${files.length} (${activeFilename}): ${rawMsg}`
+        : rawMsg;
+    failProgress(errorMsg);
   }
+}
+
+async function handleSelectedFiles(fileList: FileList | File[] | null | undefined): Promise<void> {
+  const allFiles = fileList ? Array.from(fileList) : [];
+  if (allFiles.length === 0) return;
+
+  const supported = allFiles.filter(isSupportedDocumentFile);
+  if (supported.length === 0) {
+    failProgress("Unsupported file type. Select or drop .pdf or .txt files.");
+    return;
+  }
+
+  if (supported.length < allFiles.length) {
+    showToast(
+      `Skipped ${allFiles.length - supported.length} unsupported file(s); processing ${supported.length} supported file(s).`
+    );
+  }
+
+  const payloads: QueuedFilePayload[] = [];
+  for (const file of supported) {
+    const buf = await file.arrayBuffer();
+    payloads.push({
+      filename: file.name,
+      mimeType: file.type || "application/octet-stream",
+      bytes: new Uint8Array(buf),
+    });
+  }
+
+  await processFileBatch(payloads);
 }
 
 function renderMirrorList(): void {
@@ -282,7 +434,21 @@ function escapeHtml(input: string): string {
     .replaceAll('"', "&quot;");
 }
 
-function wireUi(): void {
+export function wireUi(): void {
+  currentMaskedText = "";
+  currentEntities = [];
+  latestCheckpointId = null;
+  reviewMode = "pills";
+  activeBatchContext = null;
+  if (progressHideTimer !== null) {
+    window.clearTimeout(progressHideTimer);
+    progressHideTimer = null;
+  }
+  if (toastHideTimer !== null) {
+    window.clearTimeout(toastHideTimer);
+    toastHideTimer = null;
+  }
+
   // Tabs
   document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -320,11 +486,10 @@ function wireUi(): void {
     fileInput.click()
   );
   fileInput.addEventListener("change", () => {
-    const file = fileInput.files?.[0];
-    if (!file) return;
-    void file.arrayBuffer().then((buf) =>
-      handleFilePayload(file.name, file.type, bytesToBase64(new Uint8Array(buf)))
-    );
+    const selected = fileInput.files ? Array.from(fileInput.files) : [];
+    fileInput.value = "";
+    if (selected.length === 0) return;
+    void handleSelectedFiles(selected);
   });
 
   dropZone.addEventListener("dragover", (e) => {
@@ -337,11 +502,7 @@ function wireUi(): void {
   dropZone.addEventListener("drop", (e) => {
     e.preventDefault();
     dropZone.classList.remove("drag-active");
-    const file = e.dataTransfer?.files?.[0];
-    if (!file) return;
-    void file.arrayBuffer().then((buf) =>
-      handleFilePayload(file.name, file.type, bytesToBase64(new Uint8Array(buf)))
-    );
+    void handleSelectedFiles(e.dataTransfer?.files);
   });
 
   // Mask text
@@ -349,6 +510,7 @@ function wireUi(): void {
     const text = byId<HTMLTextAreaElement>("raw-input").value;
     if (!text.trim()) return;
     const includeNote = byId<HTMLInputElement>("ai-token-note-toggle").checked;
+    showProgress("Scanning text...", 0, false);
     void sendNative({
       action: "anonymize_text",
       params: { text, include_ai_token_note: includeNote },
@@ -359,7 +521,7 @@ function wireUi(): void {
           return refreshVault();
         }
       })
-      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      .catch((err) => failProgress(err instanceof Error ? err.message : String(err)));
   });
 
   // Explicit Sanitize Chat Box
@@ -372,6 +534,7 @@ function wireUi(): void {
           return;
         }
         const includeNote = byId<HTMLInputElement>("ai-token-note-toggle").checked;
+        showProgress("Scanning chat box...", 0, false);
         const maskedResp = await sendNative({
           action: "anonymize_text",
           params: { text: composerText, include_ai_token_note: includeNote },
@@ -386,7 +549,7 @@ function wireUi(): void {
           showToast("Sanitized chat box in place (not auto-sent)");
         }
       })
-      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      .catch((err) => failProgress(err instanceof Error ? err.message : String(err)));
   });
 
   // Explicit Insert Safe Text
@@ -519,7 +682,10 @@ function wireUi(): void {
 
   // Listen to background push events (streaming progress, live assistant deltas, isolated file drops)
   if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-    chrome.runtime.onMessage.addListener((message: unknown) => {
+    if (runtimeMessageListener && chrome.runtime.onMessage.removeListener) {
+      chrome.runtime.onMessage.removeListener(runtimeMessageListener);
+    }
+    runtimeMessageListener = (message: unknown) => {
       if (!message || typeof message !== "object" || !("type" in message)) return;
       const msg = message as Record<string, unknown>;
 
@@ -530,9 +696,25 @@ function wireUi(): void {
         renderMirrorList();
       } else if (msg.type === "lps:dropped_file") {
         const dropped = msg as unknown as DroppedFileEvent;
-        void handleFilePayload(dropped.filename, dropped.mimeType, dropped.base64);
+        void processFileBatch([
+          {
+            filename: dropped.filename,
+            mimeType: dropped.mimeType,
+            bytes: base64ToBytes(dropped.base64),
+          },
+        ]);
+      } else if (msg.type === "lps:dropped_files") {
+        const dropped = msg as unknown as DroppedFilesEvent;
+        void processFileBatch(
+          dropped.files.map((f) => ({
+            filename: f.filename,
+            mimeType: f.mimeType,
+            bytes: base64ToBytes(f.base64),
+          }))
+        );
       }
-    });
+    };
+    chrome.runtime.onMessage.addListener(runtimeMessageListener);
   }
 
   renderMaskedReview();
@@ -541,4 +723,6 @@ function wireUi(): void {
   void refreshVault();
 }
 
-wireUi();
+if (typeof document !== "undefined" && document.getElementById("host-status-pill")) {
+  wireUi();
+}

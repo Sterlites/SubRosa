@@ -228,3 +228,12 @@ export interface DroppedFileEvent {
   mimeType: string;
   base64: string;
 }
+
+export interface DroppedFilesEvent {
+  type: "lps:dropped_files";
+  files: Array<{
+    filename: string;
+    mimeType: string;
+    base64: string;
+  }>;
+}

@@ -1,11 +1,16 @@
 import { resolveAdapterForHost, type SiteAdapter } from "./adapters/index.js";
 import { bytesToBase64 } from "./shared/chunking.js";
-import type { AssistantDeltaEvent, DroppedFileEvent, ThreadTurn } from "./shared/types.js";
+import type {
+  AssistantDeltaEvent,
+  DroppedFileEvent,
+  DroppedFilesEvent,
+  ThreadTurn,
+} from "./shared/types.js";
 
 export interface ContentControllerDeps {
   doc: Document;
   adapter: SiteAdapter;
-  sendMessage: (msg: AssistantDeltaEvent | DroppedFileEvent) => void;
+  sendMessage: (msg: AssistantDeltaEvent | DroppedFileEvent | DroppedFilesEvent) => void;
 }
 
 /**
@@ -112,30 +117,41 @@ export class ContentController {
       const files = e.dataTransfer?.files;
       if (!files || files.length === 0) return;
 
-      const file = files[0];
-      if (!file) return;
-      const isSupported =
-        file.type === "application/pdf" ||
-        file.type === "text/plain" ||
-        file.name.toLowerCase().endsWith(".pdf") ||
-        file.name.toLowerCase().endsWith(".txt");
+      const supported = Array.from(files).filter(
+        (file) =>
+          file.type === "application/pdf" ||
+          file.type === "text/plain" ||
+          file.name.toLowerCase().endsWith(".pdf") ||
+          file.name.toLowerCase().endsWith(".txt")
+      );
+      if (supported.length === 0) return;
 
-      if (!isSupported) return;
-
-      // Block host LLM page from seeing the unredacted dropped file.
+      // Block host LLM page from seeing any unredacted dropped files.
       e.preventDefault();
       e.stopImmediatePropagation();
 
-      file
-        .arrayBuffer()
-        .then((buf) => {
-          const event: DroppedFileEvent = {
-            type: "lps:dropped_file",
-            filename: file.name,
-            mimeType: file.type || "application/octet-stream",
-            base64: bytesToBase64(new Uint8Array(buf)),
-          };
-          this.deps.sendMessage(event);
+      void Promise.all(
+        supported.map(async (file) => ({
+          filename: file.name,
+          mimeType: file.type || "application/octet-stream",
+          base64: bytesToBase64(new Uint8Array(await file.arrayBuffer())),
+        }))
+      )
+        .then((encoded) => {
+          if (encoded.length === 1) {
+            const first = encoded[0]!;
+            this.deps.sendMessage({
+              type: "lps:dropped_file",
+              filename: first.filename,
+              mimeType: first.mimeType,
+              base64: first.base64,
+            });
+          } else {
+            this.deps.sendMessage({
+              type: "lps:dropped_files",
+              files: encoded,
+            });
+          }
         })
         .catch(() => {});
     };

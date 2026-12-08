@@ -257,6 +257,18 @@ h2 {
   transition: width 150ms ease;
 }
 
+.progress-box.progress-error {
+  border-color: var(--danger);
+}
+
+.progress-box.progress-error .progress-meta {
+  color: var(--danger);
+}
+
+.progress-box.progress-error .progress-fill {
+  background: var(--danger);
+}
+
 .review-surface {
   min-height: 110px;
   max-height: 240px;
@@ -353,4 +365,9 @@ h2 {
   padding: 8px 10px;
   border-radius: 6px;
   font-size: 12px;
+}
+
+.toast.toast-error {
+  border-color: var(--danger);
+  color: var(--danger);
 }

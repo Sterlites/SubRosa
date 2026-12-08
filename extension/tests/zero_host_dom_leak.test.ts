@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { ChatGptAdapter, ClaudeAdapter, GeminiAdapter } from "../src/adapters/index.js";
 import { ContentController } from "../src/content.js";
-import type { AssistantDeltaEvent, DroppedFileEvent } from "../src/shared/types.js";
+import type { AssistantDeltaEvent, DroppedFileEvent, DroppedFilesEvent } from "../src/shared/types.js";
 
 const SECRET_PII_STRINGS = [
   "Rajesh Sharma",
@@ -32,7 +32,7 @@ describe("Zero-Host-DOM-Leak verification across Gemini, Claude, and ChatGPT", (
       </main>
     `;
 
-    const emitted: Array<AssistantDeltaEvent | DroppedFileEvent> = [];
+    const emitted: Array<AssistantDeltaEvent | DroppedFileEvent | DroppedFilesEvent> = [];
     const controller = new ContentController({
       doc: document,
       adapter: new GeminiAdapter(),
@@ -65,7 +65,7 @@ describe("Zero-Host-DOM-Leak verification across Gemini, Claude, and ChatGPT", (
       </div>
     `;
 
-    const emitted: Array<AssistantDeltaEvent | DroppedFileEvent> = [];
+    const emitted: Array<AssistantDeltaEvent | DroppedFileEvent | DroppedFilesEvent> = [];
     const controller = new ContentController({
       doc: document,
       adapter: new ClaudeAdapter(),
@@ -96,7 +96,7 @@ describe("Zero-Host-DOM-Leak verification across Gemini, Claude, and ChatGPT", (
       </section>
     `;
 
-    const emitted: Array<AssistantDeltaEvent | DroppedFileEvent> = [];
+    const emitted: Array<AssistantDeltaEvent | DroppedFileEvent | DroppedFilesEvent> = [];
     const controller = new ContentController({
       doc: document,
       adapter: new ChatGptAdapter(),
