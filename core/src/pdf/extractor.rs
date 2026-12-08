@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use lru::LruCache;
@@ -7,6 +8,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, CoreResult};
+use crate::paths::collect_library_search_dirs;
 use crate::pdf::ocr::{OcrEngine, RenderedPage, run_adaptive_ocr};
 
 /// SHA-256 RAM LRU cache capacity (12 recently processed PDFs).
@@ -90,6 +92,7 @@ pub fn strip_pdf_metadata_in_memory(pdf_bytes: &[u8]) -> Vec<u8> {
 /// and a 12-entry SHA-256 RAM LRU cache.
 pub struct PdfExtractor {
     ocr: Arc<dyn OcrEngine>,
+    models_dir: Option<PathBuf>,
     cache: Mutex<LruCache<[u8; 32], ExtractedPdf>>,
 }
 
@@ -98,6 +101,16 @@ impl PdfExtractor {
         let cap = NonZeroUsize::new(PDF_CACHE_CAPACITY).expect("non-zero LRU capacity");
         Self {
             ocr,
+            models_dir: None,
+            cache: Mutex::new(LruCache::new(cap)),
+        }
+    }
+
+    pub fn with_models_dir(ocr: Arc<dyn OcrEngine>, models_dir: PathBuf) -> Self {
+        let cap = NonZeroUsize::new(PDF_CACHE_CAPACITY).expect("non-zero LRU capacity");
+        Self {
+            ocr,
+            models_dir: Some(models_dir),
             cache: Mutex::new(LruCache::new(cap)),
         }
     }
@@ -151,6 +164,35 @@ impl PdfExtractor {
         Ok(extracted)
     }
 
+    fn bind_pdfium(&self) -> CoreResult<Box<dyn PdfiumLibraryBindings>> {
+        if let Some(explicit) = std::env::var_os("LPS_PDFIUM_PATH")
+            && !explicit.is_empty()
+        {
+            let path = PathBuf::from(explicit);
+            let candidate = if path.is_dir() {
+                Pdfium::pdfium_platform_library_name_at_path(&path)
+            } else {
+                path
+            };
+            if let Ok(bindings) = Pdfium::bind_to_library(&candidate) {
+                return Ok(bindings);
+            }
+        }
+
+        for dir in collect_library_search_dirs(self.models_dir.as_deref()) {
+            let candidate = Pdfium::pdfium_platform_library_name_at_path(&dir);
+            if candidate.exists()
+                && let Ok(bindings) = Pdfium::bind_to_library(&candidate)
+            {
+                return Ok(bindings);
+            }
+        }
+
+        Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path("./"))
+            .or_else(|_| Pdfium::bind_to_system_library())
+            .map_err(|e| CoreError::Pdf(format!("Pdfium library unavailable: {e}")))
+    }
+
     fn extract_with_pdfium<F>(
         &self,
         pdf_bytes: &[u8],
@@ -159,9 +201,7 @@ impl PdfExtractor {
     where
         F: FnMut(u32, u32, bool),
     {
-        let bindings = Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path("./"))
-            .or_else(|_| Pdfium::bind_to_system_library())
-            .map_err(|e| CoreError::Pdf(format!("Pdfium library unavailable: {e}")))?;
+        let bindings = self.bind_pdfium()?;
         let pdfium = Pdfium::new(bindings);
         let document = pdfium
             .load_pdf_from_byte_slice(pdf_bytes, None)

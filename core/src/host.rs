@@ -45,7 +45,12 @@ impl HostService {
             &models_dir.join("paddleocr_v4_rec.onnx"),
         ));
 
-        Ok(Self::from_components(vault, ner, ocr, profile))
+        Ok(Self {
+            vault,
+            pipeline: PiiPipeline::new(ner, profile),
+            pdf: PdfExtractor::with_models_dir(ocr, models_dir.to_path_buf()),
+            started_at: Instant::now(),
+        })
     }
 
     /// Construct a host from explicit injected components (used in unit and integration tests).

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
 use legal_privacy_shield_core::host::{HostService, run_native_messaging_loop};
+use legal_privacy_shield_core::paths::resolve_app_dir;
 
 #[tokio::main]
 async fn main() {
@@ -21,12 +22,8 @@ async fn main() {
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let data_dir = std::env::var_os("LPS_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| exe_dir.join("data"));
-    let models_dir = std::env::var_os("LPS_MODELS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| exe_dir.join("models"));
+    let data_dir = resolve_app_dir("LPS_DATA_DIR", "data", &exe_dir);
+    let models_dir = resolve_app_dir("LPS_MODELS_DIR", "models", &exe_dir);
 
     let service = match HostService::open_default(&data_dir, &models_dir) {
         Ok(svc) => svc,

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::error::{CoreError, CoreResult};
+use crate::paths::init_ort_environment;
 
 pub const DEFAULT_OCR_DPI: u32 = 150;
 pub const ESCALATED_OCR_DPI: u32 = 300;
@@ -94,11 +95,17 @@ impl PaddleOcrOnnxEngine {
         det: &Path,
         rec: &Path,
     ) -> CoreResult<(ort::session::Session, ort::session::Session)> {
-        let env = ort::init()
-            .with_name("legal_privacy_shield_ocr")
-            .with_telemetry(false)
-            .build()
-            .map_err(|e| CoreError::Pdf(format!("ORT environment error: {e}")))?;
+        let mut model_dirs: Vec<&Path> = Vec::new();
+        if let Some(dir) = det.parent() {
+            model_dirs.push(dir);
+        }
+        if let Some(dir) = rec.parent()
+            && !model_dirs.contains(&dir)
+        {
+            model_dirs.push(dir);
+        }
+        let env = init_ort_environment("legal_privacy_shield_ocr", &model_dirs)
+            .map_err(CoreError::Pdf)?;
         let det_sess = ort::session::Session::builder(&env)
             .map_err(|e| CoreError::Pdf(format!("ORT det builder error: {e}")))?
             .commit_from_file(det)

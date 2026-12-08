@@ -4,6 +4,7 @@ use std::sync::{LazyLock, Mutex};
 use regex::Regex;
 
 use crate::error::{CoreError, CoreResult};
+use crate::paths::init_ort_environment;
 use crate::pii::patterns::DetectedSpan;
 
 /// Default entity labels targeted by GLiNER (`gliner_multi_pii-v1`).
@@ -54,11 +55,9 @@ impl OnnxGlinerEngine {
     }
 
     fn build_session(model_path: &Path) -> CoreResult<ort::session::Session> {
-        let env = ort::init()
-            .with_name("legal_privacy_shield_gliner")
-            .with_telemetry(false)
-            .build()
-            .map_err(|e| CoreError::Pii(format!("Failed to initialize ORT environment: {e}")))?;
+        let model_dirs: Vec<&Path> = model_path.parent().into_iter().collect();
+        let env = init_ort_environment("legal_privacy_shield_gliner", &model_dirs)
+            .map_err(CoreError::Pii)?;
         let mut builder = ort::session::Session::builder(&env).map_err(|e| {
             CoreError::Pii(format!("Failed to initialize ORT session builder: {e}"))
         })?;
