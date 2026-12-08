@@ -1,0 +1,60 @@
+import type { ThreadTurn } from "../shared/types.js";
+import {
+  readFromComposerElement,
+  writeIntoComposerElement,
+  type ObservedAssistantMessage,
+  type SiteAdapter,
+} from "./base.js";
+
+export class ClaudeAdapter implements SiteAdapter {
+  readonly provider = "claude" as const;
+
+  matchesHost(hostname: string): boolean {
+    return hostname === "claude.ai";
+  }
+
+  readAssistantMessages(doc: Document): ObservedAssistantMessage[] {
+    const nodes = doc.querySelectorAll<HTMLElement>(
+      "[data-is-streaming], .font-claude-message, [data-testid='assistant-message']"
+    );
+    const results: ObservedAssistantMessage[] = [];
+    nodes.forEach((node, idx) => {
+      const text = (node.textContent ?? "").trim();
+      if (text.length > 0) {
+        const id = node.getAttribute("data-message-id") ?? `claude-msg-${idx}`;
+        results.push({ messageId: id, maskedText: text });
+      }
+    });
+    return results;
+  }
+
+  readConversationTurns(doc: Document): ThreadTurn[] {
+    const nodes = doc.querySelectorAll<HTMLElement>(
+      "[data-testid='user-message'], [data-testid='assistant-message'], .font-user-message, .font-claude-message"
+    );
+    const turns: ThreadTurn[] = [];
+    nodes.forEach((node) => {
+      const content = (node.textContent ?? "").trim();
+      if (!content) return;
+      const isUser =
+        node.getAttribute("data-testid") === "user-message" ||
+        node.classList.contains("font-user-message");
+      turns.push({ role: isUser ? "user" : "assistant", content });
+    });
+    return turns;
+  }
+
+  private getComposer(doc: Document): HTMLElement | null {
+    return doc.querySelector<HTMLElement>(
+      "div.ProseMirror[contenteditable='true'], div[contenteditable='true'][aria-label*='Claude' i], textarea"
+    );
+  }
+
+  readComposerText(doc: Document): string {
+    return readFromComposerElement(this.getComposer(doc));
+  }
+
+  insertSafeText(doc: Document, maskedText: string): boolean {
+    return writeIntoComposerElement(this.getComposer(doc), maskedText);
+  }
+}

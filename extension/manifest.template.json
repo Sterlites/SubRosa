@@ -1,0 +1,45 @@
+{
+  "manifest_version": 3,
+  "name": "Legal Privacy Shield v5",
+  "version": "5.0.0",
+  "description": "100% local-first legal PII firewall with SQLCipher vault, persistent Native Messaging, and isolated Side Panel live mirror.",
+  "key": "__EXTENSION_PUBLIC_KEY__",
+  "permissions": [
+    "nativeMessaging",
+    "sidePanel",
+    "storage",
+    "activeTab",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "https://claude.ai/*",
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*"
+  ],
+  "action": {
+    "default_title": "Open Legal Privacy Shield v5"
+  },
+  "background": {
+    "service_worker": "dist/background.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "dist/src/sidepanel/index.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://claude.ai/*",
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*"
+      ],
+      "js": ["dist/content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none';"
+  }
+}

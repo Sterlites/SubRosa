@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Legal Privacy Shield v5</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand">
+        <span class="shield-badge">LPS v5</span>
+        <div>
+          <h1>Legal Privacy Shield</h1>
+          <p class="subtitle">Local-First Native Messaging Firewall</p>
+        </div>
+      </div>
+      <span id="host-status-pill" class="status-pill status-idle">Connecting...</span>
+    </header>
+
+    <nav class="tab-bar" role="tablist">
+      <button class="tab-btn active" data-tab="mask" role="tab" aria-selected="true">Mask &amp; Send</button>
+      <button class="tab-btn" data-tab="mirror" role="tab" aria-selected="false">Live Mirror</button>
+      <button class="tab-btn" data-tab="port" role="tab" aria-selected="false">Port &amp; Restore</button>
+      <button class="tab-btn" data-tab="vault" role="tab" aria-selected="false">Case Vault</button>
+    </nav>
+
+    <main class="panel-container">
+      <!-- TAB 1: MASK & SEND -->
+      <section id="tab-mask" class="tab-panel active">
+        <div id="drop-zone" class="drop-zone">
+          <p><strong>Drop PDF or TXT legal document here</strong></p>
+          <p class="muted-note">100% local extraction &amp; adaptive 150→300 DPI OCR. Zero cloud upload.</p>
+          <input id="file-input" type="file" accept=".pdf,.txt,application/pdf,text/plain" hidden />
+          <button id="browse-file-btn" class="btn btn-secondary" type="button">Select File</button>
+        </div>
+
+        <label class="field-label" for="raw-input">Or paste text to sanitize</label>
+        <textarea id="raw-input" class="code-area" rows="5" placeholder="Paste legal email, contract clause, or KYC details..."></textarea>
+
+        <div class="toolbar-row">
+          <label class="checkbox-label">
+            <input id="ai-token-note-toggle" type="checkbox" checked />
+            Include AI Token Note preamble
+          </label>
+          <div class="button-row">
+            <button id="sanitize-chatbox-btn" class="btn btn-secondary" type="button">Sanitize Chat Box</button>
+            <button id="mask-text-btn" class="btn btn-primary" type="button">Mask Text</button>
+          </div>
+        </div>
+
+        <div id="progress-box" class="progress-box hidden">
+          <div class="progress-meta">
+            <span id="progress-label">Scanning...</span>
+            <span id="progress-percent">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div class="review-header">
+          <div class="segmented">
+            <button id="mode-pills-btn" class="seg-btn active" type="button">Pills</button>
+            <button id="mode-text-btn" class="seg-btn" type="button">Text</button>
+          </div>
+          <span id="preserved-dates-badge" class="meta-badge">0 dates preserved</span>
+        </div>
+
+        <div id="pills-review" class="review-surface"></div>
+        <textarea id="text-review" class="code-area hidden" rows="7" readonly></textarea>
+
+        <div class="button-row">
+          <button id="insert-safe-btn" class="btn btn-primary" type="button">Insert Safe Text</button>
+          <button id="safe-copy-masked-btn" class="btn btn-secondary" type="button">Safe Copy</button>
+        </div>
+      </section>
+
+      <!-- TAB 2: LIVE MIRROR -->
+      <section id="tab-mirror" class="tab-panel">
+        <div class="section-intro">
+          <p class="muted-note">
+            Isolated <code>chrome-extension://</code> live mirror. Real client names never touch the host LLM DOM.
+          </p>
+        </div>
+        <div id="mirror-list" class="mirror-list"></div>
+      </section>
+
+      <!-- TAB 3: PORT & RESTORE -->
+      <section id="tab-port" class="tab-panel">
+        <p class="muted-note">
+          Capture the active masked thread, re-scan through the Rust PII firewall, store an encrypted checkpoint, and generate a cross-LLM Context Handoff Brief.
+        </p>
+        <div class="button-row">
+          <button id="capture-thread-btn" class="btn btn-primary" type="button">Capture Active Thread</button>
+          <select id="handoff-mode-select" class="select-input">
+            <option value="compact">Compact (First 2 + Last 6 Turns)</option>
+            <option value="full">Full Thread</option>
+          </select>
+          <button id="generate-handoff-btn" class="btn btn-secondary" type="button">Generate Brief</button>
+        </div>
+        <p id="checkpoint-meta" class="muted-note">No checkpoint captured in this session yet.</p>
+        <textarea id="handoff-output" class="code-area" rows="9" readonly placeholder="Generated masked Context Handoff Brief will appear here..."></textarea>
+        <div class="button-row">
+          <button id="insert-handoff-btn" class="btn btn-primary" type="button">Insert Safe Text</button>
+          <button id="copy-handoff-btn" class="btn btn-secondary" type="button">Copy Masked Brief</button>
+        </div>
+      </section>
+
+      <!-- TAB 4: CASE VAULT & DIAGNOSTICS -->
+      <section id="tab-vault" class="tab-panel">
+        <div class="toolbar-row">
+          <input id="vault-search" class="text-input" type="search" placeholder="Search tokens, types, or values..." />
+          <button id="refresh-vault-btn" class="btn btn-secondary" type="button">Refresh</button>
+        </div>
+
+        <form id="custom-term-form" class="inline-form">
+          <input id="custom-term-input" class="text-input" type="text" placeholder="Add custom protected term..." required />
+          <select id="custom-term-type" class="select-input">
+            <option value="PERSON">PERSON</option>
+            <option value="ORG">ORG</option>
+            <option value="CASE_REF">CASE_REF</option>
+            <option value="CUSTOM">CUSTOM</option>
+          </select>
+          <button class="btn btn-primary" type="submit">Add</button>
+        </form>
+
+        <div id="vault-list" class="vault-list"></div>
+
+        <div class="diagnostics-card">
+          <h2>Engine Diagnostics</h2>
+          <pre id="diagnostics-output" class="diag-pre">Loading health...</pre>
+          <div class="button-row">
+            <button id="check-health-btn" class="btn btn-secondary" type="button">Check Health</button>
+            <button id="reset-case-btn" class="btn btn-danger" type="button">Reset Case Session</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
