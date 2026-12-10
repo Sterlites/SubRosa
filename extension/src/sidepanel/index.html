@@ -9,13 +9,16 @@
   <body>
     <header class="app-header">
       <div class="brand">
-        <span id="ext-version-badge" class="shield-badge">LPS v5.1.0</span>
+        <span id="ext-version-badge" class="shield-badge">LPS v5.2.0</span>
         <div>
           <h1>Legal Privacy Shield</h1>
           <p class="subtitle">Local-First Native Messaging Firewall</p>
         </div>
       </div>
-      <span id="host-status-pill" class="status-pill status-idle">Connecting...</span>
+      <div class="engine-controls">
+        <span id="host-status-pill" class="status-pill status-idle">Starting...</span>
+        <button id="engine-toggle-btn" class="btn btn-engine-toggle" type="button" title="Start or stop the local privacy engine">Stop</button>
+      </div>
     </header>
 
     <nav class="tab-bar" role="tablist">
@@ -156,6 +159,7 @@
           <pre id="diagnostics-output" class="diag-pre">Loading health...</pre>
           <div class="button-row">
             <button id="run-diagnostics-btn" class="btn btn-primary" type="button">Run Self-Test</button>
+            <button id="restart-engine-btn" class="btn btn-secondary" type="button">Restart Engine</button>
             <button id="check-health-btn" class="btn btn-secondary" type="button">Check Health</button>
             <button id="copy-diagnostics-btn" class="btn btn-secondary" type="button">Copy Report</button>
             <button id="reset-case-btn" class="btn btn-danger" type="button">Reset Case Session</button>

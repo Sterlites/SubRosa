@@ -217,9 +217,9 @@ export class ContentController {
 
 function getExtensionVersion(): string {
   try {
-    return chrome.runtime.getManifest?.()?.version ?? "5.1.0";
+    return chrome.runtime.getManifest?.()?.version ?? "5.2.0";
   } catch {
-    return "5.1.0";
+    return "5.2.0";
   }
 }
 

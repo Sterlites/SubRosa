@@ -58,3 +58,14 @@ jobs:
 
       - name: Run Vitest + jsdom + built-bundle test suite
         run: npm test
+
+      - name: Upload built extension bundle artifact (on main)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SubRosa-Extension-Dist
+          path: |
+            extension/dist/**
+            extension/manifest.template.json
+            scripts/update.ps1
+          retention-days: 14

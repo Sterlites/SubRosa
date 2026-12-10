@@ -13,6 +13,17 @@ import {
   type WireFrame,
 } from "./shared/types.js";
 
+export type EngineStatus = "stopped" | "starting" | "running" | "reconnecting" | "error";
+
+export interface EngineLifecycleState {
+  status: EngineStatus;
+  connected: boolean;
+  manuallyStopped: boolean;
+  reconnectAttempts: number;
+  lastError: string | null;
+  startedAt: string | null;
+}
+
 export interface NativePortLike {
   postMessage(message: unknown): void;
   disconnect(): void;
@@ -39,7 +50,8 @@ interface PendingRequest {
 
 /**
  * Persistent Chrome Native Messaging port manager with transparent < 1 MB chunking,
- * automatic reconnect with exponential backoff, and request/stream multiplexing.
+ * explicit Start/Stop/Restart lifecycle controls, automatic reconnect with exponential
+ * backoff (disabled when manually stopped), and request/stream multiplexing.
  */
 export class NativeMessagingManager {
   private port: NativePortLike | null = null;
@@ -48,12 +60,35 @@ export class NativeMessagingManager {
   private readonly streamListeners = new Set<(event: StreamEvent) => void>();
   private reconnectAttempts = 0;
   private reconnectScheduled = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private manuallyStopped = false;
+  private status: EngineStatus = "stopped";
+  private lastError: string | null = null;
+  private startedAt: string | null = null;
   private disposed = false;
 
   constructor(private readonly deps: NativeMessagingDeps) {}
 
   get isConnected(): boolean {
     return this.port !== null;
+  }
+
+  getState(): EngineLifecycleState {
+    return {
+      status: this.status,
+      connected: this.port !== null,
+      manuallyStopped: this.manuallyStopped,
+      reconnectAttempts: this.reconnectAttempts,
+      lastError: this.lastError,
+      startedAt: this.startedAt,
+    };
+  }
+
+  private emitEngineState(): void {
+    this.deps.broadcastToSidepanel?.({
+      type: "lps:engine_state",
+      state: this.getState(),
+    });
   }
 
   onStream(listener: (event: StreamEvent) => void): () => void {
@@ -63,14 +98,88 @@ export class NativeMessagingManager {
     };
   }
 
+  /**
+   * Explicitly start the local Rust Native Messaging engine in the background.
+   * Clears any previous manual-stop flag and spawns the native host via Chromium.
+   */
+  start(): NativePortLike {
+    this.manuallyStopped = false;
+    this.lastError = null;
+    this.status = "starting";
+    this.emitEngineState();
+    const port = this.connect();
+    this.status = "running";
+    this.startedAt = new Date().toISOString();
+    this.deps.logger?.log("INFO", "background", "engine_started", "Local privacy engine started");
+    this.emitEngineState();
+    return port;
+  }
+
+  /**
+   * Explicitly stop the local Rust Native Messaging engine, cancelling any reconnect
+   * loop and closing stdin so the background host process exits cleanly.
+   */
+  stop(reason = "Engine stopped by user. Click Start Engine to resume."): void {
+    this.manuallyStopped = true;
+    this.reconnectScheduled = false;
+    this.reconnectAttempts = 0;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    const activePort = this.port;
+    this.port = null;
+    this.reassembler = new ChunkReassembler();
+    this.status = "stopped";
+    this.startedAt = null;
+    this.lastError = null;
+
+    for (const [id, waiter] of this.pending.entries()) {
+      this.pending.delete(id);
+      waiter.reject(new Error(reason));
+    }
+
+    if (activePort) {
+      try {
+        activePort.disconnect();
+      } catch {
+        // Ignore disconnect errors on already-closed ports.
+      }
+    }
+
+    this.deps.logger?.log("INFO", "background", "engine_stopped", reason);
+    this.emitEngineState();
+  }
+
+  /** Cleanly stop and immediately restart the background Native Messaging engine. */
+  restart(): NativePortLike {
+    this.deps.logger?.log("INFO", "background", "engine_restarting", "Restarting local privacy engine");
+    this.stop("Restarting local privacy engine...");
+    return this.start();
+  }
+
   connect(): NativePortLike {
     if (this.port) {
       return this.port;
     }
 
-    const port = this.deps.connectNative(NATIVE_HOST_NAME);
+    let port: NativePortLike;
+    try {
+      port = this.deps.connectNative(NATIVE_HOST_NAME);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.status = "error";
+      this.lastError = msg;
+      this.deps.logger?.log("ERROR", "background", "native_connect_failed", msg);
+      this.emitEngineState();
+      throw err;
+    }
+
     this.port = port;
     this.reconnectScheduled = false;
+    this.status = "running";
+    this.startedAt = this.startedAt ?? new Date().toISOString();
     this.deps.logger?.log("INFO", "background", "native_connect", `Connected to ${NATIVE_HOST_NAME}`);
 
     port.onMessage.addListener((raw: unknown) => {
@@ -78,6 +187,11 @@ export class NativeMessagingManager {
     });
 
     port.onDisconnect.addListener(() => {
+      // If stop() already cleared this.port, do not overwrite stopped state or reconnect.
+      if (this.manuallyStopped || this.port !== port) {
+        return;
+      }
+
       const reason =
         this.deps.getLastErrorMessage?.() ?? "Native messaging host disconnected";
       this.deps.logger?.log("WARN", "background", "native_disconnect", reason, {
@@ -85,6 +199,8 @@ export class NativeMessagingManager {
       });
       this.port = null;
       this.reassembler = new ChunkReassembler();
+      this.lastError = reason;
+      this.startedAt = null;
 
       // Reject all currently in-flight requests cleanly.
       for (const [id, waiter] of this.pending.entries()) {
@@ -92,8 +208,13 @@ export class NativeMessagingManager {
         waiter.reject(new Error(reason));
       }
 
-      if (!this.disposed) {
+      if (!this.disposed && !this.manuallyStopped) {
+        this.status = "reconnecting";
+        this.emitEngineState();
         this.scheduleReconnect();
+      } else {
+        this.status = "stopped";
+        this.emitEngineState();
       }
     });
 
@@ -101,7 +222,7 @@ export class NativeMessagingManager {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectScheduled || this.disposed) {
+    if (this.reconnectScheduled || this.disposed || this.manuallyStopped) {
       return;
     }
     this.reconnectScheduled = true;
@@ -110,9 +231,11 @@ export class NativeMessagingManager {
 
     const trigger = () => {
       this.reconnectScheduled = false;
-      if (!this.disposed && !this.port) {
+      this.reconnectTimer = null;
+      if (!this.disposed && !this.manuallyStopped && !this.port) {
         try {
           this.connect();
+          this.emitEngineState();
         } catch (err) {
           this.deps.logger?.log(
             "ERROR",
@@ -128,7 +251,7 @@ export class NativeMessagingManager {
     if (this.deps.scheduleReconnect) {
       this.deps.scheduleReconnect(trigger, delayMs);
     } else {
-      setTimeout(trigger, delayMs);
+      this.reconnectTimer = setTimeout(trigger, delayMs);
     }
   }
 
@@ -154,6 +277,11 @@ export class NativeMessagingManager {
 
     // Only reset reconnect backoff once the host proves it is alive with a valid frame.
     this.reconnectAttempts = 0;
+    this.lastError = null;
+    if (this.status !== "running") {
+      this.status = "running";
+      this.emitEngineState();
+    }
 
     if (msg.kind === "stream") {
       for (const listener of this.streamListeners) {
@@ -177,6 +305,11 @@ export class NativeMessagingManager {
    * automatically splitting into `< 1 MB` ChunkFrames when needed.
    */
   sendRequest(request: RequestEnvelope): Promise<ResponseEnvelope> {
+    if (this.manuallyStopped) {
+      return Promise.reject(
+        new Error("Engine is stopped. Click Start Engine in the header to resume.")
+      );
+    }
     const port = this.connect();
 
     return new Promise<ResponseEnvelope>((resolve, reject) => {
@@ -199,17 +332,14 @@ export class NativeMessagingManager {
 
   dispose(): void {
     this.disposed = true;
-    if (this.port) {
-      this.port.disconnect();
-      this.port = null;
-    }
+    this.stop("Service worker shutting down");
   }
 }
 
 /**
  * Enforce that only isolated extension pages (e.g. `chrome.sidePanel`) can invoke
- * `lps:native_request`. Content scripts on host LLM tabs must never access the native
- * vault or de-anonymization endpoints.
+ * `lps:native_request` or engine lifecycle controls. Content scripts on host LLM tabs
+ * must never access the native vault or de-anonymization endpoints.
  */
 export function isAuthorizedNativeSender(
   sender: { id?: string; url?: string; tab?: unknown } | undefined,
@@ -259,7 +389,7 @@ function initChromeServiceWorker(): void {
 
   const extensionBaseUrl = chrome.runtime.getURL("");
   logger.log("INFO", "background", "service_worker_init", "Legal Privacy Shield service worker ready", {
-    context: { version: chrome.runtime.getManifest?.()?.version ?? "5.1.0" },
+    context: { version: chrome.runtime.getManifest?.()?.version ?? "5.2.0" },
   });
 
   chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
@@ -292,6 +422,36 @@ function initChromeServiceWorker(): void {
     if (msg.type === "lps:clear_logs") {
       logger.clear();
       sendResponse({ ok: true });
+      return false;
+    }
+
+    // Engine lifecycle controls (restricted to isolated extension pages)
+    if (
+      msg.type === "lps:engine_status" ||
+      msg.type === "lps:engine_start" ||
+      msg.type === "lps:engine_stop" ||
+      msg.type === "lps:engine_restart"
+    ) {
+      if (!isAuthorizedNativeSender(sender, chrome.runtime.id, extensionBaseUrl)) {
+        sendResponse({ ok: false, error: "Unauthorized sender for engine lifecycle control" });
+        return false;
+      }
+      try {
+        if (msg.type === "lps:engine_start") {
+          manager.start();
+        } else if (msg.type === "lps:engine_stop") {
+          manager.stop();
+        } else if (msg.type === "lps:engine_restart") {
+          manager.restart();
+        }
+        sendResponse({ ok: true, state: manager.getState() });
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          state: manager.getState(),
+        });
+      }
       return false;
     }
 
