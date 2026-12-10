@@ -5,6 +5,7 @@ use hmac::{Hmac, Mac};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::Sha256;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::crypto::{SecretKey, SecretString};
 use crate::error::{CoreError, CoreResult};
@@ -39,9 +40,9 @@ impl VaultDb {
 
         let conn = Connection::open(db_path)?;
         let hex_key = key.to_hex();
-        // Raw 256-bit key in SQLCipher format x'<64 hex chars>'
-        let pragma_sql = format!("PRAGMA key = \"x'{}'\";", hex_key.as_str());
-        conn.execute_batch(&pragma_sql)?;
+        // Raw 256-bit key in SQLCipher format x'<64 hex chars>' (zeroized on drop)
+        let pragma_sql = Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", hex_key.as_str()));
+        conn.execute_batch(pragma_sql.as_str())?;
         conn.execute_batch(
             "PRAGMA cipher_memory_security = ON;
              PRAGMA journal_mode = DELETE;
@@ -220,12 +221,38 @@ impl VaultDb {
         let now = Utc::now().to_rfc3339();
         let hash = self.dedup_hash(session_id, secret.as_str());
 
-        if let Some(existing_token) = token {
+        if let Some(existing_token) = token
+            && let Some(existing_entry) = self.get_entry_by_token(session_id, existing_token)?
+        {
+            // Check whether another mapping in the same session already owns this plaintext hash.
+            let colliding_token: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT token FROM mappings WHERE session_id = ?1 AND dedup_hash = ?2 AND token != ?3",
+                    params![session_id, hash, existing_token],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(other) = colliding_token {
+                return Err(CoreError::InvalidRequest(format!(
+                    "Plaintext is already mapped to {other} in this session"
+                )));
+            }
+
+            // If entity_type changed, allocate a matching token prefix so token and entity_type never diverge.
+            let target_token = if existing_entry.entity_type != clean_type {
+                let next_index = self.next_entity_index(session_id, &clean_type)?;
+                format!("[[{clean_type}_{next_index}]]")
+            } else {
+                existing_token.to_string()
+            };
+
             let updated = self.conn.execute(
                 "UPDATE mappings
-                 SET entity_type = ?1, plaintext = ?2, dedup_hash = ?3, updated_at = ?4
-                 WHERE session_id = ?5 AND token = ?6",
+                 SET token = ?1, entity_type = ?2, plaintext = ?3, dedup_hash = ?4, updated_at = ?5
+                 WHERE session_id = ?6 AND token = ?7",
                 params![
+                    target_token,
                     clean_type,
                     secret.as_str(),
                     hash,
@@ -236,9 +263,9 @@ impl VaultDb {
             )?;
             if updated > 0 {
                 return self
-                    .get_entry_by_token(session_id, existing_token)?
+                    .get_entry_by_token(session_id, &target_token)?
                     .ok_or_else(|| {
-                        CoreError::Vault(format!("Updated token {existing_token} disappeared"))
+                        CoreError::Vault(format!("Updated token {target_token} disappeared"))
                     });
             }
         }

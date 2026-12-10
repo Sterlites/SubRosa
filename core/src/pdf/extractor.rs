@@ -55,11 +55,13 @@ pub fn clean_gmail_print_noise(raw: &str) -> String {
 }
 
 /// Strip sensitive PDF metadata dictionary entries (`/Author`, `/Title`, `/Subject`, `/Creator`,
-/// `/Producer`, `/Keywords`) in memory before parsing so metadata never leaks.
+/// `/Producer`, `/Keywords`) and inline XMP `<x:xmpmeta>...</x:xmpmeta>` packets in memory
+/// (preserving byte offsets so PDF cross-reference tables remain valid).
 pub fn strip_pdf_metadata_in_memory(pdf_bytes: &[u8]) -> Vec<u8> {
     let mut sanitized = pdf_bytes.to_vec();
     for key in [
         b"/Author" as &[u8],
+        b"/Title",
         b"/Creator",
         b"/Producer",
         b"/Subject",
@@ -69,12 +71,49 @@ pub fn strip_pdf_metadata_in_memory(pdf_bytes: &[u8]) -> Vec<u8> {
         while idx + key.len() < sanitized.len() {
             if &sanitized[idx..idx + key.len()] == key {
                 let mut pos = idx + key.len();
+                // Ensure the key is not a prefix of a longer PDF name token.
+                if pos < sanitized.len()
+                    && !sanitized[pos].is_ascii_whitespace()
+                    && sanitized[pos] != b'('
+                    && sanitized[pos] != b'<'
+                {
+                    idx += 1;
+                    continue;
+                }
                 while pos < sanitized.len() && sanitized[pos].is_ascii_whitespace() {
                     pos += 1;
                 }
                 if pos < sanitized.len() && sanitized[pos] == b'(' {
+                    // Literal PDF string: handle balanced parentheses and backslash escapes.
                     pos += 1;
-                    while pos < sanitized.len() && sanitized[pos] != b')' {
+                    let mut depth = 1usize;
+                    while pos < sanitized.len() && depth > 0 {
+                        if sanitized[pos] == b'\\' && pos + 1 < sanitized.len() {
+                            sanitized[pos] = b' ';
+                            sanitized[pos + 1] = b' ';
+                            pos += 2;
+                            continue;
+                        }
+                        if sanitized[pos] == b'(' {
+                            depth += 1;
+                            sanitized[pos] = b' ';
+                        } else if sanitized[pos] == b')' {
+                            depth -= 1;
+                            if depth > 0 {
+                                sanitized[pos] = b' ';
+                            }
+                        } else {
+                            sanitized[pos] = b' ';
+                        }
+                        pos += 1;
+                    }
+                } else if pos + 1 < sanitized.len()
+                    && sanitized[pos] == b'<'
+                    && sanitized[pos + 1] != b'<'
+                {
+                    // Hex PDF string `<FEFF...>`.
+                    pos += 1;
+                    while pos < sanitized.len() && sanitized[pos] != b'>' {
                         sanitized[pos] = b' ';
                         pos += 1;
                     }
@@ -85,7 +124,30 @@ pub fn strip_pdf_metadata_in_memory(pdf_bytes: &[u8]) -> Vec<u8> {
             }
         }
     }
+
+    // Blank out uncompressed XMP metadata packets while preserving byte length.
+    let xmp_start = b"<x:xmpmeta";
+    let xmp_end = b"</x:xmpmeta>";
+    let mut search = 0usize;
+    while let Some(rel_start) = find_subslice(&sanitized[search..], xmp_start) {
+        let abs_start = search + rel_start;
+        if let Some(rel_end) = find_subslice(&sanitized[abs_start..], xmp_end) {
+            let abs_end = abs_start + rel_end + xmp_end.len();
+            sanitized[abs_start..abs_end].fill(b' ');
+            search = abs_end;
+        } else {
+            break;
+        }
+    }
+
     sanitized
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 /// PDF extractor combining `pdfium-render`, adaptive PaddleOCR, Gmail print-noise stripping,
