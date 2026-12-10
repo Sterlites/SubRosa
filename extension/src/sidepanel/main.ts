@@ -44,6 +44,7 @@ let activeBatchContext: BatchProgressContext | null = null;
 let progressHideTimer: number | null = null;
 let toastHideTimer: number | null = null;
 let runtimeMessageListener: ((message: unknown) => void) | null = null;
+let wiredRoot: HTMLElement | null = null;
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -87,13 +88,83 @@ async function sendNative(payload: RequestPayload): Promise<ResponseEnvelope> {
   return reply.response;
 }
 
-async function sendToActiveTab<T = unknown>(message: Record<string, unknown>): Promise<T> {
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  const tabId = tabs[0]?.id;
-  if (tabId === undefined) {
-    throw new Error("No active browser tab found");
+const SUPPORTED_LLM_LABELS: Record<string, string> = {
+  "gemini.google.com": "Gemini",
+  "claude.ai": "Claude",
+  "chatgpt.com": "ChatGPT",
+  "chat.openai.com": "ChatGPT",
+};
+
+export function detectSupportedProvider(url: string | undefined): string | null {
+  if (!url) return null;
+  try {
+    const host = new URL(url).hostname;
+    return SUPPORTED_LLM_LABELS[host] ?? null;
+  } catch {
+    return null;
   }
-  return (await chrome.tabs.sendMessage(tabId, message)) as T;
+}
+
+function isMissingReceiverError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes("Receiving end does not exist") ||
+    msg.includes("Could not establish connection")
+  );
+}
+
+export async function sendToActiveTab<T = unknown>(
+  message: Record<string, unknown>
+): Promise<T> {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  const activeTab = tabs[0];
+  const tabId = activeTab?.id;
+  if (tabId === undefined) {
+    throw new Error("No active browser tab found.");
+  }
+
+  if (activeTab?.url && !detectSupportedProvider(activeTab.url)) {
+    throw new Error(
+      "Open Claude, Gemini, or ChatGPT in the active tab to insert or scan directly (or click Safe Copy)."
+    );
+  }
+
+  try {
+    return (await chrome.tabs.sendMessage(tabId, message)) as T;
+  } catch (err) {
+    if (isMissingReceiverError(err) && chrome.scripting?.executeScript) {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ["dist/content.js"],
+      });
+      return (await chrome.tabs.sendMessage(tabId, message)) as T;
+    }
+    if (isMissingReceiverError(err)) {
+      throw new Error(
+        "Tab connection not ready. Refresh the Claude/Gemini/ChatGPT tab once and try again."
+      );
+    }
+    throw err;
+  }
+}
+
+async function refreshActiveTabStatus(): Promise<void> {
+  const banner = document.getElementById("tab-status-banner");
+  if (!banner || typeof chrome === "undefined" || !chrome.tabs?.query) return;
+  try {
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const provider = detectSupportedProvider(tabs[0]?.url);
+    if (provider) {
+      banner.textContent = `Connected to ${provider}`;
+      banner.className = "context-pill context-ok";
+    } else {
+      banner.textContent = "Open Claude, Gemini, or ChatGPT to insert directly";
+      banner.className = "context-pill context-warn";
+    }
+  } catch {
+    banner.textContent = "Active tab unavailable";
+    banner.className = "context-pill context-neutral";
+  }
 }
 
 function showProgress(labelText: string, percent: number, autoHide = false): void {
@@ -165,8 +236,23 @@ function renderMaskedReview(): void {
   textEl.value = currentMaskedText;
   pillsEl.innerHTML = "";
 
-  if (!currentMaskedText) {
-    pillsEl.textContent = "Masked preview will appear here after scanning.";
+  const insertBtn = document.getElementById("insert-safe-btn") as HTMLButtonElement | null;
+  const copyBtn = document.getElementById("safe-copy-masked-btn") as HTMLButtonElement | null;
+  const hasMasked = currentMaskedText.trim().length > 0;
+  if (insertBtn) insertBtn.disabled = !hasMasked;
+  if (copyBtn) copyBtn.disabled = !hasMasked;
+
+  const entityBadge = document.getElementById("entity-count-badge");
+  if (entityBadge) {
+    entityBadge.textContent = `${currentEntities.length} ${currentEntities.length === 1 ? "entity" : "entities"} masked`;
+    entityBadge.className = currentEntities.length > 0 ? "meta-badge" : "meta-badge meta-neutral";
+  }
+
+  if (!hasMasked) {
+    pillsEl.innerHTML =
+      '<span class="review-empty-state">Upload a PDF/TXT or paste text in Step 1. Masked tokens like <code>[[PERSON_1]]</code> will appear here for review before anything reaches the AI.</span>';
+    pillsEl.classList.toggle("hidden", reviewMode !== "pills");
+    textEl.classList.toggle("hidden", reviewMode !== "text");
     return;
   }
 
@@ -418,6 +504,18 @@ async function refreshHealth(): Promise<void> {
       pill.textContent = `Host Ready (${h.version})`;
       pill.className = "status-pill status-ok";
       out.textContent = JSON.stringify(h, null, 2);
+      const ocrBadge = document.getElementById("ocr-status-badge");
+      if (ocrBadge) {
+        if (h.ocr_backend === "paddleocr_v4_onnx") {
+          ocrBadge.textContent = "Local OCR Ready";
+          ocrBadge.className = "context-pill context-ok";
+        } else {
+          ocrBadge.textContent = "OCR Models Missing (Text PDFs only)";
+          ocrBadge.className = "context-pill context-warn";
+          ocrBadge.title =
+            "Place paddleocr_v4_det.onnx and paddleocr_v4_rec.onnx in models/ to scan image-only PDFs.";
+        }
+      }
     }
   } catch (err) {
     pill.textContent = "Host Offline";
@@ -435,6 +533,11 @@ function escapeHtml(input: string): string {
 }
 
 export function wireUi(): void {
+  const root = document.getElementById("host-status-pill");
+  if (root && wiredRoot === root) {
+    return;
+  }
+  wiredRoot = root;
   currentMaskedText = "";
   currentEntities = [];
   latestCheckpointId = null;
@@ -555,9 +658,31 @@ export function wireUi(): void {
   // Explicit Insert Safe Text
   byId<HTMLButtonElement>("insert-safe-btn").addEventListener("click", () => {
     if (!currentMaskedText) return;
-    void sendToActiveTab({ type: "lps:insert_safe_text", text: currentMaskedText })
-      .then(() => showToast("Inserted masked safe text into chat box"))
-      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+    void sendToActiveTab<{ ok?: boolean }>({
+      type: "lps:insert_safe_text",
+      text: currentMaskedText,
+    })
+      .then((res) => {
+        if (res && res.ok === false) {
+          failProgress(
+            "Could not find the AI chat input box on this page. Click inside the chat box or use Safe Copy."
+          );
+          return;
+        }
+        showToast("Inserted masked safe text into chat box (not auto-sent)");
+      })
+      .catch((err) => failProgress(err instanceof Error ? err.message : String(err)));
+  });
+
+  // Clear preview
+  const clearBtn = document.getElementById("clear-review-btn");
+  clearBtn?.addEventListener("click", () => {
+    currentMaskedText = "";
+    currentEntities = [];
+    byId<HTMLTextAreaElement>("raw-input").value = "";
+    byId<HTMLSpanElement>("preserved-dates-badge").textContent = "0 dates preserved";
+    byId<HTMLDivElement>("progress-box").classList.add("hidden");
+    renderMaskedReview();
   });
 
   // Explicit Safe Copy
@@ -721,6 +846,20 @@ export function wireUi(): void {
   renderMirrorList();
   void refreshHealth();
   void refreshVault();
+  void refreshActiveTabStatus();
+
+  if (typeof chrome !== "undefined" && chrome.tabs?.onActivated) {
+    chrome.tabs.onActivated.addListener(() => {
+      void refreshActiveTabStatus();
+    });
+  }
+  if (typeof chrome !== "undefined" && chrome.tabs?.onUpdated) {
+    chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
+      if (changeInfo.url || changeInfo.status === "complete") {
+        void refreshActiveTabStatus();
+      }
+    });
+  }
 }
 
 if (typeof document !== "undefined" && document.getElementById("host-status-pill")) {

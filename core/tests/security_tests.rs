@@ -298,3 +298,36 @@ fn vault_upsert_updates_token_prefix_on_type_change_and_rejects_duplicate_plaint
         .expect_err("duplicate plaintext must error cleanly");
     assert!(err.to_string().contains("already mapped"));
 }
+
+#[test]
+fn empty_text_never_prepends_ai_token_note_and_scanned_pdf_without_ocr_errors_clearly() {
+    use legal_privacy_shield_core::pdf::ensure_non_empty_pdf_text;
+
+    let dir = tempdir().expect("tempdir");
+    let vault = VaultDb::open(&dir.path().join("vault.db"), SecretKey::new([0x88u8; 32]))
+        .expect("open vault");
+    let pipeline = legal_privacy_shield_core::pii::PiiPipeline::new(
+        Arc::new(MockNerEngine::default()),
+        VaultProfile::default(),
+    );
+
+    let res = pipeline
+        .anonymize_text(&vault, "sess-empty", "   \n\t  ", true)
+        .expect("anonymize empty");
+    assert!(
+        res.masked_text.trim().is_empty(),
+        "AI Token Note preamble must not be prepended to empty text: {}",
+        res.masked_text
+    );
+
+    let err = ensure_non_empty_pdf_text("   ", 3, "paddleocr_v4_unloaded")
+        .expect_err("scanned PDF without OCR must return actionable error");
+    let msg = err.to_string();
+    assert!(msg.contains("Scanned/image-only PDF"));
+    assert!(msg.contains("paddleocr_v4_det.onnx"));
+    assert!(msg.contains("3 page(s)"));
+
+    assert!(
+        ensure_non_empty_pdf_text("Clause 1. Payment terms", 1, "paddleocr_v4_unloaded").is_ok()
+    );
+}

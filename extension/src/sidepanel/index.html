@@ -28,15 +28,25 @@
     <main class="panel-container">
       <!-- TAB 1: MASK & SEND -->
       <section id="tab-mask" class="tab-panel active">
+        <div class="context-strip">
+          <span id="tab-status-banner" class="context-pill context-neutral">Checking active tab...</span>
+          <span id="ocr-status-badge" class="context-pill context-neutral">Checking OCR...</span>
+        </div>
+
+        <div class="step-header">
+          <span class="step-num">1</span>
+          <span class="step-title">Add legal document or paste text</span>
+        </div>
+
         <div id="drop-zone" class="drop-zone">
-          <p><strong>Drop PDF or TXT legal documents here</strong></p>
+          <p class="drop-title"><strong>Drop PDF or TXT files here</strong></p>
           <p class="muted-note">100% local extraction &amp; adaptive 150→300 DPI OCR. Zero cloud upload.</p>
           <input id="file-input" type="file" accept=".pdf,.txt,application/pdf,text/plain" multiple hidden />
           <button id="browse-file-btn" class="btn btn-secondary" type="button">Select File(s)</button>
         </div>
 
         <label class="field-label" for="raw-input">Or paste text to sanitize</label>
-        <textarea id="raw-input" class="code-area" rows="5" placeholder="Paste legal email, contract clause, or KYC details..."></textarea>
+        <textarea id="raw-input" class="code-area" rows="4" placeholder="Paste legal email, contract clause, or KYC details..."></textarea>
 
         <div class="toolbar-row">
           <label class="checkbox-label">
@@ -44,12 +54,12 @@
             Include AI Token Note preamble
           </label>
           <div class="button-row">
-            <button id="sanitize-chatbox-btn" class="btn btn-secondary" type="button">Sanitize Chat Box</button>
+            <button id="sanitize-chatbox-btn" class="btn btn-secondary" type="button" title="Mask text already typed into the AI chat box">Sanitize Chat Box</button>
             <button id="mask-text-btn" class="btn btn-primary" type="button">Mask Text</button>
           </div>
         </div>
 
-        <div id="progress-box" class="progress-box hidden">
+        <div id="progress-box" class="progress-box hidden" role="status" aria-live="polite">
           <div class="progress-meta">
             <span id="progress-label">Scanning...</span>
             <span id="progress-percent">0%</span>
@@ -57,6 +67,12 @@
           <div class="progress-track">
             <div id="progress-fill" class="progress-fill" style="width: 0%"></div>
           </div>
+        </div>
+
+        <div class="step-header">
+          <span class="step-num">2</span>
+          <span class="step-title">Review masked output</span>
+          <span id="entity-count-badge" class="meta-badge meta-neutral">0 entities masked</span>
         </div>
 
         <div class="review-header">
@@ -70,9 +86,17 @@
         <div id="pills-review" class="review-surface"></div>
         <textarea id="text-review" class="code-area hidden" rows="7" readonly></textarea>
 
-        <div class="button-row">
-          <button id="insert-safe-btn" class="btn btn-primary" type="button">Insert Safe Text</button>
-          <button id="safe-copy-masked-btn" class="btn btn-secondary" type="button">Safe Copy</button>
+        <div class="sticky-action-bar">
+          <div class="step-header step-header-compact">
+            <span class="step-num">3</span>
+            <span class="step-title">Send safely to AI</span>
+          </div>
+          <div class="button-row action-row-full">
+            <button id="insert-safe-btn" class="btn btn-primary btn-grow" type="button" disabled>Insert into Chat</button>
+            <button id="safe-copy-masked-btn" class="btn btn-secondary" type="button" disabled>Safe Copy</button>
+            <button id="clear-review-btn" class="btn btn-ghost" type="button" title="Clear masked preview">Clear</button>
+          </div>
+          <p class="muted-note action-hint">Never auto-sends — review in the chat box, then press Send yourself.</p>
         </div>
       </section>
 

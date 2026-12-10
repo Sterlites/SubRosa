@@ -305,6 +305,7 @@ impl PdfExtractor {
         }
 
         let combined = clean_gmail_print_noise(&page_texts.join("\n\n"));
+        ensure_non_empty_pdf_text(&combined, total_pages as usize, self.ocr.backend_name())?;
         Ok(ExtractedPdf {
             text: combined,
             pages_processed: total_pages as usize,
@@ -341,4 +342,24 @@ fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&out);
     arr
+}
+
+/// Validate that PDF extraction yielded readable text, returning an actionable error when a
+/// scanned/image-only PDF is uploaded without local PaddleOCR ONNX models installed.
+pub fn ensure_non_empty_pdf_text(
+    text: &str,
+    pages_processed: usize,
+    ocr_backend: &str,
+) -> CoreResult<()> {
+    if !text.trim().is_empty() {
+        return Ok(());
+    }
+    if ocr_backend == "paddleocr_v4_unloaded" {
+        return Err(CoreError::Pdf(format!(
+            "Scanned/image-only PDF ({pages_processed} page(s) with no selectable text): local PaddleOCR ONNX models (paddleocr_v4_det.onnx, paddleocr_v4_rec.onnx) are not installed in models/. Install the OCR models or upload a text-searchable PDF."
+        )));
+    }
+    Err(CoreError::Pdf(format!(
+        "No readable text could be extracted from this PDF ({pages_processed} page(s))."
+    )))
 }
