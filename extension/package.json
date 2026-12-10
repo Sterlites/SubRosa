@@ -9,10 +9,10 @@
     "test": "vitest run"
   },
   "devDependencies": {
-    "@types/chrome": "^0.0.278",
+    "@types/chrome": "^0.0.280",
     "jsdom": "^25.0.1",
     "typescript": "^5.6.3",
     "vite": "^5.4.10",
-    "vitest": "^2.1.4"
+    "vitest": "^2.1.8"
   }
 }
