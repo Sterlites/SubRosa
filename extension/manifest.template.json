@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Legal Privacy Shield v5",
-  "version": "5.0.0",
-  "description": "100% local-first legal PII firewall with SQLCipher vault, persistent Native Messaging, and isolated Side Panel live mirror.",
+  "version": "5.1.0",
+  "description": "100% local-first legal PII firewall with SQLCipher vault, persistent Native Messaging, per-tab agent isolation, and structured diagnostics.",
   "key": "__EXTENSION_PUBLIC_KEY__",
   "permissions": [
     "nativeMessaging",

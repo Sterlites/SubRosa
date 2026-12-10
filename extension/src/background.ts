@@ -1,5 +1,10 @@
 import { ChunkReassembler, encodeWireFrames } from "./shared/chunking.js";
 import {
+  StructuredLogger,
+  type LogFilter,
+  type StructuredLogEntry,
+} from "./shared/logger.js";
+import {
   NATIVE_HOST_NAME,
   type HostMessage,
   type RequestEnvelope,
@@ -24,6 +29,7 @@ export interface NativeMessagingDeps {
   broadcastToSidepanel?: (message: unknown) => void;
   scheduleReconnect?: (fn: () => void, delayMs: number) => void;
   getLastErrorMessage?: () => string | undefined;
+  logger?: StructuredLogger;
 }
 
 interface PendingRequest {
@@ -65,6 +71,7 @@ export class NativeMessagingManager {
     const port = this.deps.connectNative(NATIVE_HOST_NAME);
     this.port = port;
     this.reconnectScheduled = false;
+    this.deps.logger?.log("INFO", "background", "native_connect", `Connected to ${NATIVE_HOST_NAME}`);
 
     port.onMessage.addListener((raw: unknown) => {
       this.handleInboundFrame(raw);
@@ -73,6 +80,9 @@ export class NativeMessagingManager {
     port.onDisconnect.addListener(() => {
       const reason =
         this.deps.getLastErrorMessage?.() ?? "Native messaging host disconnected";
+      this.deps.logger?.log("WARN", "background", "native_disconnect", reason, {
+        context: { pendingCount: this.pending.size },
+      });
       this.port = null;
       this.reassembler = new ChunkReassembler();
 
@@ -103,7 +113,13 @@ export class NativeMessagingManager {
       if (!this.disposed && !this.port) {
         try {
           this.connect();
-        } catch {
+        } catch (err) {
+          this.deps.logger?.log(
+            "ERROR",
+            "background",
+            "native_reconnect_failed",
+            err instanceof Error ? err.message : String(err)
+          );
           this.scheduleReconnect();
         }
       }
@@ -172,7 +188,11 @@ export class NativeMessagingManager {
         }
       } catch (err) {
         this.pending.delete(request.request_id);
-        reject(err instanceof Error ? err : new Error(String(err)));
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.deps.logger?.log("ERROR", "background", "native_send_failed", error.message, {
+          context: { action: request.action, requestId: request.request_id },
+        });
+        reject(error);
       }
     });
   }
@@ -210,23 +230,37 @@ function initChromeServiceWorker(): void {
     return;
   }
 
+  const logger = new StructuredLogger(250);
+  const broadcast = (message: unknown): void => {
+    chrome.runtime.sendMessage(message).catch(() => {
+      // Side panel may not be open yet; ignore benign receiver errors.
+    });
+  };
+
   const manager = new NativeMessagingManager({
     connectNative: (name) => chrome.runtime.connectNative(name),
-    broadcastToSidepanel: (message) => {
-      chrome.runtime.sendMessage(message).catch(() => {
-        // Side panel may not be open yet; ignore benign receiver errors.
-      });
-    },
+    broadcastToSidepanel: broadcast,
     getLastErrorMessage: () => chrome.runtime.lastError?.message,
+    logger,
   });
 
   if (chrome.sidePanel?.setPanelBehavior) {
     chrome.sidePanel
       .setPanelBehavior({ openPanelOnActionClick: true })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        logger.log(
+          "WARN",
+          "background",
+          "sidepanel_behavior_failed",
+          err instanceof Error ? err.message : String(err)
+        );
+      });
   }
 
   const extensionBaseUrl = chrome.runtime.getURL("");
+  logger.log("INFO", "background", "service_worker_init", "Legal Privacy Shield service worker ready", {
+    context: { version: chrome.runtime.getManifest?.()?.version ?? "5.1.0" },
+  });
 
   chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
     if (!message || typeof message !== "object" || !("type" in message)) {
@@ -235,8 +269,41 @@ function initChromeServiceWorker(): void {
 
     const msg = message as Record<string, unknown>;
 
+    if (msg.type === "lps:log" && msg.entry && typeof msg.entry === "object") {
+      const incoming = msg.entry as StructuredLogEntry;
+      const tagged: StructuredLogEntry = {
+        ...incoming,
+        ...(sender.tab?.id !== undefined && incoming.tabId === undefined
+          ? { tabId: sender.tab.id }
+          : {}),
+      };
+      logger.ingest(tagged);
+      broadcast({ type: "lps:log_entry", entry: tagged });
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (msg.type === "lps:get_logs") {
+      const filter = (msg.filter as LogFilter | undefined) ?? undefined;
+      sendResponse({ ok: true, entries: logger.getEntries(filter) });
+      return false;
+    }
+
+    if (msg.type === "lps:clear_logs") {
+      logger.clear();
+      sendResponse({ ok: true });
+      return false;
+    }
+
     if (msg.type === "lps:native_request" && msg.request) {
       if (!isAuthorizedNativeSender(sender, chrome.runtime.id, extensionBaseUrl)) {
+        logger.log(
+          "WARN",
+          "background",
+          "unauthorized_native_request",
+          "Blocked native vault request from non-extension sender",
+          { tabId: sender.tab?.id, context: { url: sender.url } }
+        );
         sendResponse({
           ok: false,
           error: "Unauthorized sender: native vault requests are restricted to extension pages",
@@ -244,15 +311,20 @@ function initChromeServiceWorker(): void {
         return false;
       }
 
+      const req = msg.request as RequestEnvelope;
       manager
-        .sendRequest(msg.request as RequestEnvelope)
+        .sendRequest(req)
         .then((response) => sendResponse({ ok: true, response }))
-        .catch((err: unknown) =>
+        .catch((err: unknown) => {
+          const errorMsg = err instanceof Error ? err.message : String(err);
+          logger.log("ERROR", "background", "native_request_failed", errorMsg, {
+            context: { action: req.action },
+          });
           sendResponse({
             ok: false,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        );
+            error: errorMsg,
+          });
+        });
       return true;
     }
 

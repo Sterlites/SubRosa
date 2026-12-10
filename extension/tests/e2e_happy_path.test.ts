@@ -277,7 +277,7 @@ describe("End-to-End Happy Path & Connection Recovery", () => {
 
     await vi.waitFor(() => {
       expect(document.getElementById("tab-status-banner")!.textContent).toContain(
-        "Connected to Claude"
+        "Claude • Tab #42 • Ready"
       );
       expect(document.getElementById("ocr-status-badge")!.textContent).toContain(
         "Local OCR Ready"
@@ -401,25 +401,21 @@ describe("End-to-End Happy Path & Connection Recovery", () => {
     expect((document.getElementById("insert-safe-btn") as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("shows a friendly message when trying to sanitize on an unsupported non-LLM tab", async () => {
+  it("shows a friendly message and disables agent actions on an unsupported non-LLM tab", async () => {
     createE2EHarness({ activeTabUrl: "https://example.com/article" });
-    const { wireUi } = await import("../src/sidepanel/main.js");
+    const { wireUi, sendToActiveTab } = await import("../src/sidepanel/main.js");
     wireUi();
 
     await vi.waitFor(() => {
       expect(document.getElementById("tab-status-banner")!.textContent).toContain(
-        "Open Claude, Gemini, or ChatGPT"
+        "Unsupported (example.com)"
       );
     });
 
-    document.getElementById("sanitize-chatbox-btn")!.click();
-
-    await vi.waitFor(() => {
-      expect(document.getElementById("progress-box")!.classList.contains("progress-error")).toBe(
-        true
-      );
-    });
-    expect(document.getElementById("progress-label")!.textContent).toContain(
+    expect((document.getElementById("sanitize-chatbox-btn") as HTMLButtonElement).disabled).toBe(
+      true
+    );
+    await expect(sendToActiveTab({ type: "lps:read_composer" })).rejects.toThrow(
       "Open Claude, Gemini, or ChatGPT"
     );
   });
