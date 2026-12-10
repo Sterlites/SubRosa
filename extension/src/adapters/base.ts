@@ -41,10 +41,21 @@ export function writeIntoComposerElement(
     el.focus();
     el.value = maskedText;
     el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
     return true;
   }
   if (el.isContentEditable || el.getAttribute("contenteditable") === "true") {
     el.focus();
+    if (typeof InputEvent !== "undefined") {
+      el.dispatchEvent(
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "insertText",
+          data: maskedText,
+        })
+      );
+    }
     const lines = maskedText.split("\n");
     if (lines.length > 1) {
       el.innerHTML = "";

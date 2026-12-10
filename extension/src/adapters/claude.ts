@@ -46,7 +46,16 @@ export class ClaudeAdapter implements SiteAdapter {
 
   private getComposer(doc: Document): HTMLElement | null {
     return doc.querySelector<HTMLElement>(
-      "div.ProseMirror[contenteditable='true'], div[contenteditable='true'][aria-label*='Claude' i], div[contenteditable='true'][role='textbox'], fieldset div[contenteditable='true'], textarea"
+      [
+        "div.ProseMirror[contenteditable='true']",
+        "[data-testid='chat-input'][contenteditable='true']",
+        "[data-testid='composer-input'][contenteditable='true']",
+        "div[contenteditable='true'][aria-label*='Claude' i]",
+        "div[contenteditable='true'][role='textbox']",
+        "fieldset div[contenteditable='true']",
+        "main div[contenteditable='true']",
+        "textarea",
+      ].join(", ")
     );
   }
 

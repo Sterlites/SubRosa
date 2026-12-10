@@ -1,4 +1,9 @@
 import { base64ToBytes, bytesToBase64 } from "../shared/chunking.js";
+import {
+  StructuredLogger,
+  type LogLevel,
+  type StructuredLogEntry,
+} from "../shared/logger.js";
 import type {
   AnonymizeResult,
   AssistantDeltaEvent,
@@ -18,10 +23,14 @@ import {
   isTextDocument,
   type NamedAnonymizeResult,
 } from "./batch.js";
-import { LiveMirrorController } from "./mirror.js";
+import {
+  TabContextStore,
+  resolveAgentProfile,
+  type TabContextState,
+} from "./tab_context.js";
 
 const SESSION_ID = "default-legal-case";
-const mirrorController = new LiveMirrorController();
+const FALLBACK_TAB_ID = -1;
 const utf8Decoder = new TextDecoder();
 
 interface BatchProgressContext {
@@ -36,28 +45,78 @@ interface QueuedFilePayload {
   bytes: Uint8Array;
 }
 
-let currentMaskedText = "";
-let currentEntities: AnonymizeResult["entities"] = [];
-let latestCheckpointId: string | null = null;
-let reviewMode: "pills" | "text" = "pills";
+let tabStore = new TabContextStore();
+let structuredLogger = new StructuredLogger(200);
+let logScopeFilter: "tab" | "all" = "tab";
 let activeBatchContext: BatchProgressContext | null = null;
 let progressHideTimer: number | null = null;
 let toastHideTimer: number | null = null;
-let runtimeMessageListener: ((message: unknown) => void) | null = null;
+let runtimeMessageListener:
+  | ((message: unknown, sender?: chrome.runtime.MessageSender) => void)
+  | null = null;
+let tabActivatedListener: ((activeInfo: { tabId: number }) => void) | null = null;
+let tabUpdatedListener:
+  | ((tabId: number, changeInfo: { url?: string; status?: string }, tab?: chrome.tabs.Tab) => void)
+  | null = null;
+let tabRemovedListener: ((tabId: number) => void) | null = null;
 let wiredRoot: HTMLElement | null = null;
-const activityLog: string[] = [];
 let lastHealthReport: Record<string, unknown> | null = null;
 
-function logActivity(level: "INFO" | "WARN" | "ERR", message: string): void {
-  const ts = new Date().toISOString().slice(11, 19);
-  activityLog.push(`[${ts}] [${level}] ${message}`);
-  if (activityLog.length > 30) {
-    activityLog.shift();
+export function getTabContextStore(): TabContextStore {
+  return tabStore;
+}
+
+export function getStructuredLogger(): StructuredLogger {
+  return structuredLogger;
+}
+
+function getExtensionVersion(): string {
+  try {
+    return chrome.runtime.getManifest?.()?.version ?? "5.1.0";
+  } catch {
+    return "5.1.0";
   }
+}
+
+function getCurrentContext(): TabContextState {
+  const existing = tabStore.getActiveContext();
+  if (existing) return existing;
+  return tabStore.setActiveTab(FALLBACK_TAB_ID, "");
+}
+
+function renderStructuredLogs(): void {
   const logEl = document.getElementById("activity-log-output");
-  if (logEl) {
-    logEl.textContent = activityLog.join("\n");
-  }
+  if (!logEl) return;
+  const activeTabId = tabStore.getActiveTabId();
+  const filter =
+    logScopeFilter === "tab" && activeTabId !== null && activeTabId !== FALLBACK_TAB_ID
+      ? { tabId: activeTabId }
+      : undefined;
+  logEl.textContent = structuredLogger.formatLines(filter);
+}
+
+function logEvent(
+  level: LogLevel,
+  event: string,
+  message: string,
+  context?: Record<string, unknown>,
+  explicitTabId?: number
+): StructuredLogEntry {
+  const active = tabStore.getActiveContext();
+  const tabId =
+    explicitTabId ??
+    (active && active.tabId !== FALLBACK_TAB_ID ? active.tabId : undefined);
+  const provider =
+    explicitTabId !== undefined
+      ? tabStore.getTab(explicitTabId)?.profile.key
+      : active?.profile.key;
+  const entry = structuredLogger.log(level, "sidepanel", event, message, {
+    tabId,
+    provider,
+    context,
+  });
+  renderStructuredLogs();
+  return entry;
 }
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -94,29 +153,21 @@ async function sendNative(payload: RequestPayload): Promise<ResponseEnvelope> {
   })) as { ok: boolean; response?: ResponseEnvelope; error?: string };
 
   if (!reply?.ok || !reply.response) {
-    throw new Error(reply?.error ?? "Native host request failed");
+    const err = reply?.error ?? "Native host request failed";
+    logEvent("ERROR", "native_request_error", err, { action: payload.action });
+    throw new Error(err);
   }
   if (!reply.response.ok) {
-    throw new Error(reply.response.error ?? "Host returned error");
+    const err = reply.response.error ?? "Host returned error";
+    logEvent("ERROR", "native_host_error", err, { action: payload.action });
+    throw new Error(err);
   }
   return reply.response;
 }
 
-const SUPPORTED_LLM_LABELS: Record<string, string> = {
-  "gemini.google.com": "Gemini",
-  "claude.ai": "Claude",
-  "chatgpt.com": "ChatGPT",
-  "chat.openai.com": "ChatGPT",
-};
-
 export function detectSupportedProvider(url: string | undefined): string | null {
-  if (!url) return null;
-  try {
-    const host = new URL(url).hostname;
-    return SUPPORTED_LLM_LABELS[host] ?? null;
-  } catch {
-    return null;
-  }
+  const { profile } = resolveAgentProfile(url);
+  return profile.supported ? profile.label : null;
 }
 
 function isMissingReceiverError(err: unknown): boolean {
@@ -127,17 +178,12 @@ function isMissingReceiverError(err: unknown): boolean {
   );
 }
 
-export async function sendToActiveTab<T = unknown>(
+export async function sendToTab<T = unknown>(
+  tabId: number,
+  tabUrl: string | undefined,
   message: Record<string, unknown>
 ): Promise<T> {
-  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  const activeTab = tabs[0];
-  const tabId = activeTab?.id;
-  if (tabId === undefined) {
-    throw new Error("No active browser tab found.");
-  }
-
-  if (activeTab?.url && !detectSupportedProvider(activeTab.url)) {
+  if (tabUrl && !resolveAgentProfile(tabUrl).profile.supported) {
     throw new Error(
       "Open Claude, Gemini, or ChatGPT in the active tab to insert or scan directly (or click Safe Copy)."
     );
@@ -147,39 +193,204 @@ export async function sendToActiveTab<T = unknown>(
     return (await chrome.tabs.sendMessage(tabId, message)) as T;
   } catch (err) {
     if (isMissingReceiverError(err) && chrome.scripting?.executeScript) {
-      logActivity("WARN", `Content script not loaded on tab ${tabId}; auto-injecting dist/content.js`);
+      logEvent(
+        "WARN",
+        "content_auto_inject",
+        `Content script missing on tab ${tabId}; injecting dist/content.js`,
+        { messageType: message.type },
+        tabId
+      );
       await chrome.scripting.executeScript({
         target: { tabId },
         files: ["dist/content.js"],
       });
-      logActivity("INFO", `Injected dist/content.js into tab ${tabId}; retrying ${String(message.type ?? "")}`);
+      logEvent(
+        "INFO",
+        "content_inject_ok",
+        `Injected dist/content.js into tab ${tabId}; retrying ${String(message.type ?? "")}`,
+        { messageType: message.type },
+        tabId
+      );
       return (await chrome.tabs.sendMessage(tabId, message)) as T;
     }
     if (isMissingReceiverError(err)) {
-      throw new Error(
-        "Tab connection not ready. Refresh the Claude/Gemini/ChatGPT tab once and try again."
-      );
+      const msg =
+        "Tab connection not ready. Refresh the Claude/Gemini/ChatGPT tab once and try again.";
+      logEvent("ERROR", "tab_receiver_missing", msg, { messageType: message.type }, tabId);
+      throw new Error(msg);
     }
+    logEvent(
+      "ERROR",
+      "tab_message_failed",
+      err instanceof Error ? err.message : String(err),
+      { messageType: message.type },
+      tabId
+    );
     throw err;
   }
 }
 
-async function refreshActiveTabStatus(): Promise<void> {
+export async function sendToActiveTab<T = unknown>(
+  message: Record<string, unknown>
+): Promise<T> {
+  const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  const activeTab = tabs[0];
+  if (!activeTab || activeTab.id === undefined) {
+    throw new Error("No active browser tab found.");
+  }
+  return sendToTab<T>(activeTab.id, activeTab.url, message);
+}
+
+function applyContextualUiForTab(ctx: TabContextState): void {
   const banner = document.getElementById("tab-status-banner");
-  if (!banner || typeof chrome === "undefined" || !chrome.tabs?.query) return;
+  const tabLabel = ctx.tabId !== FALLBACK_TAB_ID ? `Tab #${ctx.tabId}` : "Active Tab";
+
+  if (banner) {
+    if (!ctx.profile.supported) {
+      banner.textContent = `${ctx.profile.label} — Safe Copy only`;
+      banner.className = "context-pill context-warn";
+      banner.title = ctx.profile.composerHint;
+    } else if (ctx.connected && ctx.composerFound) {
+      banner.textContent = `${ctx.profile.label} • ${tabLabel} • Ready`;
+      banner.className = "context-pill context-ok";
+      banner.title = ctx.profile.composerHint;
+    } else if (ctx.connected) {
+      banner.textContent = `${ctx.profile.label} • ${tabLabel} • Waiting for chat box`;
+      banner.className = "context-pill context-warn";
+      banner.title = "Content script is connected, but the chat input box is not mounted yet.";
+    } else {
+      banner.textContent = `${ctx.profile.label} • ${tabLabel} • Connecting...`;
+      banner.className = "context-pill context-neutral";
+      banner.title = ctx.profile.composerHint;
+    }
+  }
+
+  const insertBtn = document.getElementById("insert-safe-btn") as HTMLButtonElement | null;
+  if (insertBtn) {
+    insertBtn.textContent = ctx.profile.insertCta;
+    insertBtn.title = ctx.profile.composerHint;
+  }
+
+  const sanitizeBtn = document.getElementById("sanitize-chatbox-btn") as HTMLButtonElement | null;
+  if (sanitizeBtn) {
+    sanitizeBtn.textContent = ctx.profile.sanitizeCta;
+    sanitizeBtn.disabled = !ctx.profile.supported;
+    sanitizeBtn.title = ctx.profile.supported
+      ? `Mask text currently typed in ${ctx.profile.label}'s chat box`
+      : ctx.profile.composerHint;
+  }
+
+  const captureBtn = document.getElementById("capture-thread-btn") as HTMLButtonElement | null;
+  if (captureBtn) {
+    captureBtn.textContent = ctx.profile.captureCta;
+    captureBtn.disabled = !ctx.profile.supported;
+  }
+
+  const insertHandoffBtn = document.getElementById("insert-handoff-btn") as HTMLButtonElement | null;
+  if (insertHandoffBtn) {
+    insertHandoffBtn.textContent = ctx.profile.insertHandoffCta;
+    insertHandoffBtn.disabled = !ctx.profile.supported;
+  }
+
+  const mirrorLabel = document.getElementById("mirror-context-label");
+  if (mirrorLabel) {
+    mirrorLabel.textContent = ctx.profile.supported
+      ? `Isolated live mirror for ${ctx.profile.label} (${tabLabel}). Real client names never touch the host LLM DOM.`
+      : `No supported AI chat active (${ctx.profile.label}). Switch to a Claude, Gemini, or ChatGPT tab to view its isolated Live Mirror.`;
+  }
+}
+
+function syncDomFromContext(ctx: TabContextState): void {
+  const rawInputEl = document.getElementById("raw-input") as HTMLTextAreaElement | null;
+  if (rawInputEl && rawInputEl.value !== ctx.rawInput) {
+    rawInputEl.value = ctx.rawInput;
+  }
+
+  const datesBadge = document.getElementById("preserved-dates-badge");
+  if (datesBadge) {
+    datesBadge.textContent = `${ctx.preservedDatesCount} dates preserved`;
+  }
+
+  const pillsBtn = document.getElementById("mode-pills-btn");
+  const textBtn = document.getElementById("mode-text-btn");
+  pillsBtn?.classList.toggle("active", ctx.reviewMode === "pills");
+  textBtn?.classList.toggle("active", ctx.reviewMode === "text");
+
+  const checkpointMeta = document.getElementById("checkpoint-meta");
+  if (checkpointMeta) {
+    checkpointMeta.textContent = ctx.checkpointMeta;
+  }
+
+  const handoffOutput = document.getElementById("handoff-output") as HTMLTextAreaElement | null;
+  if (handoffOutput) {
+    handoffOutput.value = ctx.handoffOutput;
+  }
+
+  applyContextualUiForTab(ctx);
+  renderMaskedReview();
+  renderMirrorList();
+  renderStructuredLogs();
+}
+
+export async function refreshActiveTabContext(): Promise<TabContextState | null> {
+  if (typeof chrome === "undefined" || !chrome.tabs?.query) {
+    return getCurrentContext();
+  }
+
   try {
     const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    const provider = detectSupportedProvider(tabs[0]?.url);
-    if (provider) {
-      banner.textContent = `Connected to ${provider}`;
-      banner.className = "context-pill context-ok";
-    } else {
-      banner.textContent = "Open Claude, Gemini, or ChatGPT to insert directly";
-      banner.className = "context-pill context-warn";
+    const activeTab = tabs[0];
+    if (!activeTab || activeTab.id === undefined) {
+      return getCurrentContext();
     }
-  } catch {
-    banner.textContent = "Active tab unavailable";
-    banner.className = "context-pill context-neutral";
+
+    const prevTabId = tabStore.getActiveTabId();
+    const ctx = tabStore.setActiveTab(activeTab.id, activeTab.url ?? "");
+    if (prevTabId !== null && prevTabId !== activeTab.id) {
+      logEvent(
+        "INFO",
+        "tab_switched",
+        `Switched context to ${ctx.profile.label} (tab ${activeTab.id})`,
+        { previousTabId: prevTabId, hostname: ctx.hostname },
+        activeTab.id
+      );
+    }
+
+    syncDomFromContext(ctx);
+
+    if (ctx.profile.supported) {
+      try {
+        const ping = await sendToTab<{
+          ok?: boolean;
+          provider?: string;
+          composerFound?: boolean;
+          assistantMessageCount?: number;
+        }>(activeTab.id, activeTab.url, { type: "lps:ping" });
+
+        ctx.connected = Boolean(ping?.ok);
+        ctx.composerFound = Boolean(ping?.composerFound);
+        ctx.assistantMessageCount = Number(ping?.assistantMessageCount ?? 0);
+        ctx.lastError = null;
+        ctx.lastSyncedAt = new Date().toISOString();
+      } catch (err) {
+        ctx.connected = false;
+        ctx.composerFound = false;
+        ctx.lastError = err instanceof Error ? err.message : String(err);
+      }
+
+      if (tabStore.getActiveTabId() === activeTab.id) {
+        applyContextualUiForTab(ctx);
+      }
+    }
+
+    return ctx;
+  } catch (err) {
+    logEvent(
+      "ERROR",
+      "tab_query_failed",
+      err instanceof Error ? err.message : String(err)
+    );
+    return getCurrentContext();
   }
 }
 
@@ -224,7 +435,8 @@ export function failProgress(errorMessage: string): void {
   label.textContent = errorMessage;
   pct.textContent = "Failed";
   fill.style.width = "100%";
-  logActivity("ERR", errorMessage);
+  getCurrentContext().lastError = errorMessage;
+  logEvent("ERROR", "ui_action_failed", errorMessage);
   showToast(errorMessage, true);
 }
 
@@ -247,40 +459,41 @@ function updateProgress(event: StreamEvent): void {
 }
 
 function renderMaskedReview(): void {
+  const ctx = getCurrentContext();
   const pillsEl = byId<HTMLDivElement>("pills-review");
   const textEl = byId<HTMLTextAreaElement>("text-review");
 
-  textEl.value = currentMaskedText;
+  textEl.value = ctx.maskedText;
   pillsEl.innerHTML = "";
 
   const insertBtn = document.getElementById("insert-safe-btn") as HTMLButtonElement | null;
   const copyBtn = document.getElementById("safe-copy-masked-btn") as HTMLButtonElement | null;
-  const hasMasked = currentMaskedText.trim().length > 0;
-  if (insertBtn) insertBtn.disabled = !hasMasked;
+  const hasMasked = ctx.maskedText.trim().length > 0;
+  if (insertBtn) insertBtn.disabled = !hasMasked || !ctx.profile.supported;
   if (copyBtn) copyBtn.disabled = !hasMasked;
 
   const entityBadge = document.getElementById("entity-count-badge");
   if (entityBadge) {
-    entityBadge.textContent = `${currentEntities.length} ${currentEntities.length === 1 ? "entity" : "entities"} masked`;
-    entityBadge.className = currentEntities.length > 0 ? "meta-badge" : "meta-badge meta-neutral";
+    entityBadge.textContent = `${ctx.entities.length} ${ctx.entities.length === 1 ? "entity" : "entities"} masked`;
+    entityBadge.className = ctx.entities.length > 0 ? "meta-badge" : "meta-badge meta-neutral";
   }
 
   if (!hasMasked) {
     pillsEl.innerHTML =
       '<span class="review-empty-state">Upload a PDF/TXT or paste text in Step 1. Masked tokens like <code>[[PERSON_1]]</code> will appear here for review before anything reaches the AI.</span>';
-    pillsEl.classList.toggle("hidden", reviewMode !== "pills");
-    textEl.classList.toggle("hidden", reviewMode !== "text");
+    pillsEl.classList.toggle("hidden", ctx.reviewMode !== "pills");
+    textEl.classList.toggle("hidden", ctx.reviewMode !== "text");
     return;
   }
 
   let cursor = 0;
-  const sorted = [...currentEntities].sort((a, b) => a.start - b.start);
+  const sorted = [...ctx.entities].sort((a, b) => a.start - b.start);
 
   for (const ent of sorted) {
-    if (ent.start < cursor || ent.end > currentMaskedText.length) continue;
+    if (ent.start < cursor || ent.end > ctx.maskedText.length) continue;
     if (ent.start > cursor) {
       pillsEl.appendChild(
-        document.createTextNode(currentMaskedText.slice(cursor, ent.start))
+        document.createTextNode(ctx.maskedText.slice(cursor, ent.start))
       );
     }
 
@@ -298,12 +511,12 @@ function renderMaskedReview(): void {
     cursor = ent.end;
   }
 
-  if (cursor < currentMaskedText.length) {
-    pillsEl.appendChild(document.createTextNode(currentMaskedText.slice(cursor)));
+  if (cursor < ctx.maskedText.length) {
+    pillsEl.appendChild(document.createTextNode(ctx.maskedText.slice(cursor)));
   }
 
-  pillsEl.classList.toggle("hidden", reviewMode !== "pills");
-  textEl.classList.toggle("hidden", reviewMode !== "text");
+  pillsEl.classList.toggle("hidden", ctx.reviewMode !== "pills");
+  textEl.classList.toggle("hidden", ctx.reviewMode !== "text");
 }
 
 async function handlePillAction(token: string, entityType: string): Promise<void> {
@@ -318,35 +531,57 @@ async function handlePillAction(token: string, entityType: string): Promise<void
         action: "vault_unmask",
         params: { token, allowlist: true },
       });
+      logEvent("INFO", "vault_unmask", `Unmasked and allowlisted ${token}`);
       showToast(`Unmasked & allowlisted ${token}`);
     } else {
       await sendNative({
         action: "vault_upsert",
         params: { token, entity_type: entityType, plaintext: action.trim() },
       });
+      logEvent("INFO", "vault_upsert", `Updated ${token} in encrypted Vault`);
       showToast(`Updated ${token} in encrypted Vault`);
     }
     await refreshVault();
   } catch (err) {
-    showToast(err instanceof Error ? err.message : String(err));
+    const msg = err instanceof Error ? err.message : String(err);
+    logEvent("ERROR", "pill_action_failed", msg);
+    showToast(msg, true);
   }
 }
 
-function applyAnonymizeResult(res: AnonymizeResult): void {
-  currentMaskedText = res.masked_text;
-  currentEntities = res.entities;
-  byId<HTMLSpanElement>("preserved-dates-badge").textContent =
-    `${res.preserved_dates_count} dates preserved`;
-  renderMaskedReview();
+function applyAnonymizeResult(res: AnonymizeResult, targetTabId?: number): void {
+  const ctx =
+    targetTabId !== undefined ? tabStore.getOrCreate(targetTabId) : getCurrentContext();
+  ctx.maskedText = res.masked_text;
+  ctx.entities = res.entities;
+  ctx.preservedDatesCount = res.preserved_dates_count;
+  ctx.lastError = null;
+
+  if (tabStore.getActiveTabId() === ctx.tabId || targetTabId === undefined) {
+    byId<HTMLSpanElement>("preserved-dates-badge").textContent =
+      `${res.preserved_dates_count} dates preserved`;
+    renderMaskedReview();
+  }
 }
 
-export async function processFileBatch(files: QueuedFilePayload[]): Promise<void> {
+export async function processFileBatch(
+  files: QueuedFilePayload[],
+  targetTabId?: number
+): Promise<void> {
   if (files.length === 0) return;
 
   const includeNote = byId<HTMLInputElement>("ai-token-note-toggle").checked;
   const results: NamedAnonymizeResult[] = [];
   let activeFileIndex = 0;
   let activeFilename = files[0]!.filename;
+
+  logEvent(
+    "INFO",
+    "file_batch_start",
+    `Processing ${files.length} file(s): ${files.map((f) => f.filename).join(", ")}`,
+    { fileCount: files.length },
+    targetTabId
+  );
 
   try {
     for (let i = 0; i < files.length; i++) {
@@ -389,7 +624,7 @@ export async function processFileBatch(files: QueuedFilePayload[]): Promise<void
 
     activeBatchContext = null;
     if (results.length > 0) {
-      applyAnonymizeResult(combineFileAnonymizeResults(results));
+      applyAnonymizeResult(combineFileAnonymizeResults(results), targetTabId);
     }
     await refreshVault();
 
@@ -397,12 +632,13 @@ export async function processFileBatch(files: QueuedFilePayload[]): Promise<void
       files.length > 1
         ? `Sanitized ${files.length} files`
         : `Sanitized ${files[0]!.filename}`;
+    logEvent("INFO", "file_batch_complete", summary, { fileCount: files.length }, targetTabId);
     showProgress(summary, 100, true);
     showToast(summary);
   } catch (err) {
     activeBatchContext = null;
     if (results.length > 0) {
-      applyAnonymizeResult(combineFileAnonymizeResults(results));
+      applyAnonymizeResult(combineFileAnonymizeResults(results), targetTabId);
     }
     const rawMsg = err instanceof Error ? err.message : String(err);
     const errorMsg =
@@ -444,14 +680,19 @@ async function handleSelectedFiles(fileList: FileList | File[] | null | undefine
 
 function renderMirrorList(): void {
   const container = byId<HTMLDivElement>("mirror-list");
-  mirrorController.render(container, {
+  const ctx = getCurrentContext();
+  ctx.mirror.render(container, {
     onSafeCopyDeanonymized: (msg) => {
       void sendNative({
         action: "safe_copy",
         params: { text: msg.maskedText, deanonymize: true },
       })
         .then(() => showToast("Cloud-Safe Copied de-anonymized reply (History excluded)"))
-        .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+        .catch((err) => {
+          const m = err instanceof Error ? err.message : String(err);
+          logEvent("ERROR", "mirror_safe_copy_failed", m);
+          showToast(m, true);
+        });
     },
     onCopyMasked: (msg) => {
       void navigator.clipboard
@@ -470,7 +711,7 @@ async function refreshVault(query?: string): Promise<void> {
     if (resp.data?.type !== "vault_entries") return;
 
     const entries: VaultEntryDto[] = resp.data.value.entries;
-    mirrorController.setVaultEntries(entries);
+    tabStore.setVaultEntries(entries);
     renderMirrorList();
 
     const listEl = byId<HTMLDivElement>("vault-list");
@@ -507,7 +748,9 @@ async function refreshVault(query?: string): Promise<void> {
       listEl.appendChild(item);
     }
   } catch (err) {
-    showToast(err instanceof Error ? err.message : String(err));
+    const msg = err instanceof Error ? err.message : String(err);
+    logEvent("ERROR", "vault_refresh_failed", msg);
+    showToast(msg, true);
   }
 }
 
@@ -521,8 +764,15 @@ async function refreshHealth(): Promise<void> {
       lastHealthReport = h as unknown as Record<string, unknown>;
       pill.textContent = `Host Ready (${h.version})`;
       pill.className = "status-pill status-ok";
-      out.textContent = JSON.stringify(h, null, 2);
-      logActivity("INFO", `Host ready v${h.version} (ner=${h.ner_backend}, ocr=${h.ocr_backend})`);
+      out.textContent = JSON.stringify(
+        { extension_version: getExtensionVersion(), host: h },
+        null,
+        2
+      );
+      logEvent("INFO", "host_health_ok", `Host ready v${h.version}`, {
+        ner: h.ner_backend,
+        ocr: h.ocr_backend,
+      });
       const ocrBadge = document.getElementById("ocr-status-badge");
       if (ocrBadge) {
         if (h.ocr_backend === "paddleocr_v4_onnx") {
@@ -537,9 +787,28 @@ async function refreshHealth(): Promise<void> {
       }
     }
   } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
     pill.textContent = "Host Offline";
     pill.className = "status-pill status-err";
-    out.textContent = err instanceof Error ? err.message : String(err);
+    out.textContent = msg;
+    logEvent("ERROR", "host_health_failed", msg);
+  }
+}
+
+async function syncBackgroundLogs(): Promise<void> {
+  if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
+  try {
+    const resp = (await chrome.runtime.sendMessage({
+      type: "lps:get_logs",
+    })) as { ok?: boolean; entries?: StructuredLogEntry[] } | undefined;
+    if (resp?.ok && Array.isArray(resp.entries)) {
+      for (const entry of resp.entries) {
+        structuredLogger.ingest(entry);
+      }
+      renderStructuredLogs();
+    }
+  } catch {
+    // Service worker may not expose lps:get_logs in mocked unit tests.
   }
 }
 
@@ -557,10 +826,9 @@ export function wireUi(): void {
     return;
   }
   wiredRoot = root;
-  currentMaskedText = "";
-  currentEntities = [];
-  latestCheckpointId = null;
-  reviewMode = "pills";
+  tabStore = new TabContextStore();
+  structuredLogger = new StructuredLogger(200);
+  logScopeFilter = "tab";
   activeBatchContext = null;
   if (progressHideTimer !== null) {
     window.clearTimeout(progressHideTimer);
@@ -569,6 +837,12 @@ export function wireUi(): void {
   if (toastHideTimer !== null) {
     window.clearTimeout(toastHideTimer);
     toastHideTimer = null;
+  }
+
+  // Stamp live manifest version into the header badge so reloads are immediately obvious.
+  const versionBadge = document.getElementById("ext-version-badge");
+  if (versionBadge) {
+    versionBadge.textContent = `LPS v${getExtensionVersion()}`;
   }
 
   // Tabs
@@ -586,15 +860,20 @@ export function wireUi(): void {
     });
   });
 
-  // Review mode toggle
+  // Persist raw input per active tab as the user types.
+  byId<HTMLTextAreaElement>("raw-input").addEventListener("input", (e) => {
+    getCurrentContext().rawInput = (e.target as HTMLTextAreaElement).value;
+  });
+
+  // Review mode toggle (per tab)
   byId<HTMLButtonElement>("mode-pills-btn").addEventListener("click", () => {
-    reviewMode = "pills";
+    getCurrentContext().reviewMode = "pills";
     byId("mode-pills-btn").classList.add("active");
     byId("mode-text-btn").classList.remove("active");
     renderMaskedReview();
   });
   byId<HTMLButtonElement>("mode-text-btn").addEventListener("click", () => {
-    reviewMode = "text";
+    getCurrentContext().reviewMode = "text";
     byId("mode-text-btn").classList.add("active");
     byId("mode-pills-btn").classList.remove("active");
     renderMaskedReview();
@@ -629,17 +908,27 @@ export function wireUi(): void {
 
   // Mask text
   byId<HTMLButtonElement>("mask-text-btn").addEventListener("click", () => {
+    const ctx = getCurrentContext();
     const text = byId<HTMLTextAreaElement>("raw-input").value;
+    ctx.rawInput = text;
     if (!text.trim()) return;
     const includeNote = byId<HTMLInputElement>("ai-token-note-toggle").checked;
     showProgress("Scanning text...", 0, false);
+    const targetTabId = ctx.tabId;
     void sendNative({
       action: "anonymize_text",
       params: { text, include_ai_token_note: includeNote },
     })
       .then((resp) => {
         if (resp.data?.type === "anonymized") {
-          applyAnonymizeResult(resp.data.value);
+          applyAnonymizeResult(resp.data.value, targetTabId);
+          logEvent(
+            "INFO",
+            "mask_text_ok",
+            `Masked ${resp.data.value.entities.length} entity(ies)`,
+            undefined,
+            targetTabId
+          );
           return refreshVault();
         }
       })
@@ -648,7 +937,11 @@ export function wireUi(): void {
 
   // Explicit Sanitize Chat Box
   byId<HTMLButtonElement>("sanitize-chatbox-btn").addEventListener("click", () => {
-    void sendToActiveTab<{ ok: boolean; text?: string }>({ type: "lps:read_composer" })
+    const ctx = getCurrentContext();
+    const targetTabId = ctx.tabId;
+    void sendToActiveTab<{ ok: boolean; text?: string; provider?: string }>({
+      type: "lps:read_composer",
+    })
       .then(async (res) => {
         const composerText = res.text ?? "";
         if (!composerText.trim()) {
@@ -656,19 +949,20 @@ export function wireUi(): void {
           return;
         }
         const includeNote = byId<HTMLInputElement>("ai-token-note-toggle").checked;
-        showProgress("Scanning chat box...", 0, false);
+        showProgress(`Scanning ${ctx.profile.label} chat box...`, 0, false);
         const maskedResp = await sendNative({
           action: "anonymize_text",
           params: { text: composerText, include_ai_token_note: includeNote },
         });
         if (maskedResp.data?.type === "anonymized") {
-          applyAnonymizeResult(maskedResp.data.value);
+          applyAnonymizeResult(maskedResp.data.value, targetTabId);
           await sendToActiveTab({
             type: "lps:insert_safe_text",
             text: maskedResp.data.value.masked_text,
           });
           await refreshVault();
-          showToast("Sanitized chat box in place (not auto-sent)");
+          logEvent("INFO", "sanitize_chatbox_ok", `Sanitized ${ctx.profile.label} chat box in place`);
+          showToast(`Sanitized ${ctx.profile.label} chat box in place (not auto-sent)`);
         }
       })
       .catch((err) => failProgress(err instanceof Error ? err.message : String(err)));
@@ -676,28 +970,34 @@ export function wireUi(): void {
 
   // Explicit Insert Safe Text
   byId<HTMLButtonElement>("insert-safe-btn").addEventListener("click", () => {
-    if (!currentMaskedText) return;
-    void sendToActiveTab<{ ok?: boolean }>({
+    const ctx = getCurrentContext();
+    if (!ctx.maskedText) return;
+    void sendToActiveTab<{ ok?: boolean; error?: string }>({
       type: "lps:insert_safe_text",
-      text: currentMaskedText,
+      text: ctx.maskedText,
     })
       .then((res) => {
         if (res && res.ok === false) {
           failProgress(
-            "Could not find the AI chat input box on this page. Click inside the chat box or use Safe Copy."
+            res.error ??
+              `Could not find the ${ctx.profile.label} chat input box on this page. Click inside the chat box or use Safe Copy.`
           );
           return;
         }
-        showToast("Inserted masked safe text into chat box (not auto-sent)");
+        logEvent("INFO", "insert_safe_ok", `Inserted masked text into ${ctx.profile.label}`);
+        showToast(`Inserted masked safe text into ${ctx.profile.label} (not auto-sent)`);
       })
       .catch((err) => failProgress(err instanceof Error ? err.message : String(err)));
   });
 
-  // Clear preview
+  // Clear preview (only for current tab)
   const clearBtn = document.getElementById("clear-review-btn");
   clearBtn?.addEventListener("click", () => {
-    currentMaskedText = "";
-    currentEntities = [];
+    const ctx = getCurrentContext();
+    ctx.rawInput = "";
+    ctx.maskedText = "";
+    ctx.entities = [];
+    ctx.preservedDatesCount = 0;
     byId<HTMLTextAreaElement>("raw-input").value = "";
     byId<HTMLSpanElement>("preserved-dates-badge").textContent = "0 dates preserved";
     byId<HTMLDivElement>("progress-box").classList.add("hidden");
@@ -706,17 +1006,19 @@ export function wireUi(): void {
 
   // Explicit Safe Copy
   byId<HTMLButtonElement>("safe-copy-masked-btn").addEventListener("click", () => {
-    if (!currentMaskedText) return;
+    const ctx = getCurrentContext();
+    if (!ctx.maskedText) return;
     void sendNative({
       action: "safe_copy",
-      params: { text: currentMaskedText, deanonymize: false },
+      params: { text: ctx.maskedText, deanonymize: false },
     })
       .then(() => showToast("Copied via cloud-safe clipboard"))
-      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
   });
 
-  // Port & Restore: Capture Thread
+  // Port & Restore: Capture Thread (per tab)
   byId<HTMLButtonElement>("capture-thread-btn").addEventListener("click", () => {
+    const ctx = getCurrentContext();
     void sendToActiveTab<{
       ok: boolean;
       provider: string;
@@ -734,40 +1036,53 @@ export function wireUi(): void {
         });
         if (resp.data?.type === "thread_captured") {
           const dto = resp.data.value;
-          latestCheckpointId = dto.checkpoint_id;
-          byId<HTMLParagraphElement>("checkpoint-meta").textContent =
-            `Checkpoint saved (${dto.turn_count} turns, ${dto.rescan_redactions} firewall redactions)`;
+          ctx.latestCheckpointId = dto.checkpoint_id;
+          ctx.checkpointMeta = `Checkpoint saved (${dto.turn_count} turns, ${dto.rescan_redactions} firewall redactions)`;
+          if (tabStore.getActiveTabId() === ctx.tabId) {
+            byId<HTMLParagraphElement>("checkpoint-meta").textContent = ctx.checkpointMeta;
+          }
+          logEvent("INFO", "thread_captured", ctx.checkpointMeta);
           showToast("Encrypted thread checkpoint saved");
         }
       })
-      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      .catch((err) => {
+        const m = err instanceof Error ? err.message : String(err);
+        logEvent("ERROR", "thread_capture_failed", m);
+        showToast(m, true);
+      });
   });
 
   byId<HTMLButtonElement>("generate-handoff-btn").addEventListener("click", () => {
-    if (!latestCheckpointId) {
+    const ctx = getCurrentContext();
+    if (!ctx.latestCheckpointId) {
       showToast("Capture a thread first");
       return;
     }
     const mode = byId<HTMLSelectElement>("handoff-mode-select").value as HandoffMode;
     void sendNative({
       action: "thread_handoff",
-      params: { checkpoint_id: latestCheckpointId, mode },
+      params: { checkpoint_id: ctx.latestCheckpointId, mode },
     })
       .then((resp) => {
         if (resp.data?.type === "thread_handoff_brief") {
-          byId<HTMLTextAreaElement>("handoff-output").value = resp.data.value.brief;
+          ctx.handoffOutput = resp.data.value.brief;
+          if (tabStore.getActiveTabId() === ctx.tabId) {
+            byId<HTMLTextAreaElement>("handoff-output").value = ctx.handoffOutput;
+          }
+          logEvent("INFO", "handoff_generated", `Generated ${mode} brief (${resp.data.value.turn_count} turns)`);
           showToast(`Generated ${mode} handoff brief (${resp.data.value.turn_count} turns)`);
         }
       })
-      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
   });
 
   byId<HTMLButtonElement>("insert-handoff-btn").addEventListener("click", () => {
+    const ctx = getCurrentContext();
     const brief = byId<HTMLTextAreaElement>("handoff-output").value;
     if (!brief) return;
     void sendToActiveTab({ type: "lps:insert_safe_text", text: brief })
-      .then(() => showToast("Inserted masked handoff brief"))
-      .catch((err) => showToast(err instanceof Error ? err.message : String(err)));
+      .then(() => showToast(`Inserted masked handoff brief into ${ctx.profile.label}`))
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
   });
 
   byId<HTMLButtonElement>("copy-handoff-btn").addEventListener("click", () => {
@@ -801,45 +1116,72 @@ export function wireUi(): void {
     });
   });
 
+  // Structured log controls
+  document.getElementById("log-scope-filter")?.addEventListener("change", (e) => {
+    logScopeFilter = (e.target as HTMLSelectElement).value === "all" ? "all" : "tab";
+    renderStructuredLogs();
+  });
+
+  document.getElementById("clear-logs-btn")?.addEventListener("click", () => {
+    structuredLogger.clear();
+    renderStructuredLogs();
+    if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+      void chrome.runtime.sendMessage({ type: "lps:clear_logs" }).catch(() => {});
+    }
+    showToast("Cleared structured logs");
+  });
+
   const runDiagnosticsSelfTest = async (): Promise<void> => {
     const out = byId<HTMLPreElement>("diagnostics-output");
-    logActivity("INFO", "Running end-to-end diagnostics self-test...");
+    logEvent("INFO", "self_test_start", "Running end-to-end diagnostics self-test");
     await refreshHealth();
+    await syncBackgroundLogs();
 
+    let activeTabId: number | null = null;
     let activeTabUrl = "unknown";
     let detectedProvider: string | null = null;
     try {
       const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      activeTabId = tabs[0]?.id ?? null;
       activeTabUrl = tabs[0]?.url ?? "unavailable";
       detectedProvider = detectSupportedProvider(tabs[0]?.url);
     } catch (err) {
-      logActivity("ERR", `tabs.query failed: ${err instanceof Error ? err.message : String(err)}`);
+      logEvent(
+        "ERROR",
+        "self_test_tabs_failed",
+        err instanceof Error ? err.message : String(err)
+      );
     }
 
     let contentPing: Record<string, unknown>;
-    if (!detectedProvider) {
+    if (!detectedProvider || activeTabId === null) {
       contentPing = {
         ok: false,
         reason: "Active tab is not Claude, Gemini, or ChatGPT",
       };
     } else {
       try {
-        contentPing = await sendToActiveTab<Record<string, unknown>>({ type: "lps:ping" });
-        logActivity(
-          "INFO",
-          `Content script ping OK on ${detectedProvider} (composerFound=${String(contentPing.composerFound)})`
-        );
+        contentPing = await sendToTab<Record<string, unknown>>(activeTabId, activeTabUrl, {
+          type: "lps:ping",
+        });
+        logEvent("INFO", "self_test_ping_ok", `Content script ping OK on ${detectedProvider}`, {
+          composerFound: contentPing.composerFound,
+          assistantMessageCount: contentPing.assistantMessageCount,
+        });
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
         contentPing = { ok: false, error: reason };
-        logActivity("ERR", `Content script ping failed: ${reason}`);
+        logEvent("ERROR", "self_test_ping_failed", reason);
       }
     }
 
     const report = {
       timestamp: new Date().toISOString(),
+      extension_version: getExtensionVersion(),
+      tracked_tabs: tabStore.listTabIds(),
       host: lastHealthReport ?? { status: "offline" },
       active_tab: {
+        id: activeTabId,
         url: activeTabUrl,
         provider: detectedProvider,
       },
@@ -858,11 +1200,11 @@ export function wireUi(): void {
 
   document.getElementById("copy-diagnostics-btn")?.addEventListener("click", () => {
     const diagText = byId<HTMLPreElement>("diagnostics-output").textContent ?? "";
-    const logText = activityLog.join("\n");
-    const fullReport = `${diagText}\n\n--- Activity Log ---\n${logText}`;
+    const logJson = JSON.stringify(structuredLogger.getEntries(), null, 2);
+    const fullReport = `${diagText}\n\n--- Structured Logs ---\n${logJson}`;
     void navigator.clipboard
       ?.writeText(fullReport)
-      .then(() => showToast("Copied diagnostics report to clipboard"));
+      .then(() => showToast("Copied diagnostics + structured logs to clipboard"));
   });
 
   byId<HTMLButtonElement>("check-health-btn").addEventListener("click", () => {
@@ -877,40 +1219,54 @@ export function wireUi(): void {
       action: "session_delete",
       params: { target_session_id: SESSION_ID },
     }).then(() => {
-      currentMaskedText = "";
-      currentEntities = [];
-      latestCheckpointId = null;
-      mirrorController.clear();
-      renderMaskedReview();
-      renderMirrorList();
+      tabStore.clearAll();
+      syncDomFromContext(getCurrentContext());
       void refreshVault();
+      logEvent("INFO", "session_reset", "Case session wiped from SQLCipher vault");
       showToast("Case session wiped from SQLCipher vault");
     });
   });
 
-  // Listen to background push events (streaming progress, live assistant deltas, isolated file drops)
+  // Listen to background & content script push events with strict per-tab isolation
   if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     if (runtimeMessageListener && chrome.runtime.onMessage.removeListener) {
       chrome.runtime.onMessage.removeListener(runtimeMessageListener);
     }
-    runtimeMessageListener = (message: unknown) => {
+    runtimeMessageListener = (
+      message: unknown,
+      sender?: chrome.runtime.MessageSender
+    ) => {
       if (!message || typeof message !== "object" || !("type" in message)) return;
       const msg = message as Record<string, unknown>;
+      const senderTabId = sender?.tab?.id;
 
       if (msg.type === "lps:stream" && msg.event) {
         updateProgress(msg.event as StreamEvent);
+      } else if (msg.type === "lps:log_entry" && msg.entry && typeof msg.entry === "object") {
+        structuredLogger.ingest(msg.entry as StructuredLogEntry);
+        renderStructuredLogs();
       } else if (msg.type === "lps:assistant_delta") {
-        mirrorController.applyDelta(msg as unknown as AssistantDeltaEvent);
-        renderMirrorList();
+        const targetTabId =
+          senderTabId ?? tabStore.getActiveTabId() ?? FALLBACK_TAB_ID;
+        tabStore.applyAssistantDelta(
+          targetTabId,
+          msg as unknown as AssistantDeltaEvent
+        );
+        if (tabStore.getActiveTabId() === targetTabId) {
+          renderMirrorList();
+        }
       } else if (msg.type === "lps:dropped_file") {
         const dropped = msg as unknown as DroppedFileEvent;
-        void processFileBatch([
-          {
-            filename: dropped.filename,
-            mimeType: dropped.mimeType,
-            bytes: base64ToBytes(dropped.base64),
-          },
-        ]);
+        void processFileBatch(
+          [
+            {
+              filename: dropped.filename,
+              mimeType: dropped.mimeType,
+              bytes: base64ToBytes(dropped.base64),
+            },
+          ],
+          senderTabId
+        );
       } else if (msg.type === "lps:dropped_files") {
         const dropped = msg as unknown as DroppedFilesEvent;
         void processFileBatch(
@@ -918,31 +1274,61 @@ export function wireUi(): void {
             filename: f.filename,
             mimeType: f.mimeType,
             bytes: base64ToBytes(f.base64),
-          }))
+          })),
+          senderTabId
         );
       }
     };
     chrome.runtime.onMessage.addListener(runtimeMessageListener);
   }
 
+  // Tab lifecycle listeners for contextual adaptation and per-tab isolation
+  if (typeof chrome !== "undefined" && chrome.tabs) {
+    if (tabActivatedListener && chrome.tabs.onActivated?.removeListener) {
+      chrome.tabs.onActivated.removeListener(tabActivatedListener);
+    }
+    if (chrome.tabs.onActivated) {
+      tabActivatedListener = () => {
+        void refreshActiveTabContext();
+      };
+      chrome.tabs.onActivated.addListener(tabActivatedListener);
+    }
+
+    if (tabUpdatedListener && chrome.tabs.onUpdated?.removeListener) {
+      chrome.tabs.onUpdated.removeListener(tabUpdatedListener);
+    }
+    if (chrome.tabs.onUpdated) {
+      tabUpdatedListener = (tabId, changeInfo) => {
+        if (changeInfo.url || changeInfo.status === "complete") {
+          if (tabId === tabStore.getActiveTabId()) {
+            void refreshActiveTabContext();
+          } else if (changeInfo.url) {
+            tabStore.getOrCreate(tabId, changeInfo.url);
+          }
+        }
+      };
+      chrome.tabs.onUpdated.addListener(tabUpdatedListener);
+    }
+
+    if (tabRemovedListener && chrome.tabs.onRemoved?.removeListener) {
+      chrome.tabs.onRemoved.removeListener(tabRemovedListener);
+    }
+    if (chrome.tabs.onRemoved) {
+      tabRemovedListener = (tabId) => {
+        tabStore.removeTab(tabId);
+        logEvent("INFO", "tab_closed", `Cleaned up isolated context for closed tab ${tabId}`);
+      };
+      chrome.tabs.onRemoved.addListener(tabRemovedListener);
+    }
+  }
+
   renderMaskedReview();
   renderMirrorList();
+  renderStructuredLogs();
   void refreshHealth();
   void refreshVault();
-  void refreshActiveTabStatus();
-
-  if (typeof chrome !== "undefined" && chrome.tabs?.onActivated) {
-    chrome.tabs.onActivated.addListener(() => {
-      void refreshActiveTabStatus();
-    });
-  }
-  if (typeof chrome !== "undefined" && chrome.tabs?.onUpdated) {
-    chrome.tabs.onUpdated.addListener((_tabId, changeInfo) => {
-      if (changeInfo.url || changeInfo.status === "complete") {
-        void refreshActiveTabStatus();
-      }
-    });
-  }
+  void syncBackgroundLogs();
+  void refreshActiveTabContext();
 }
 
 if (typeof document !== "undefined" && document.getElementById("host-status-pill")) {

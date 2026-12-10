@@ -1,5 +1,6 @@
 import { resolveAdapterForHost, type SiteAdapter } from "./adapters/index.js";
 import { bytesToBase64 } from "./shared/chunking.js";
+import { StructuredLogger, type LogLevel, type StructuredLogEntry } from "./shared/logger.js";
 import type {
   AssistantDeltaEvent,
   DroppedFileEvent,
@@ -11,6 +12,7 @@ export interface ContentControllerDeps {
   doc: Document;
   adapter: SiteAdapter;
   sendMessage: (msg: AssistantDeltaEvent | DroppedFileEvent | DroppedFilesEvent) => void;
+  onLog?: (entry: StructuredLogEntry) => void;
 }
 
 /**
@@ -26,20 +28,41 @@ export class ContentController {
   private readonly lastSeenText = new Map<string, string>();
   private dragHandler: ((e: DragEvent) => void) | null = null;
   private dropHandler: ((e: DragEvent) => void) | null = null;
+  private readonly logger = new StructuredLogger(50);
 
   constructor(private readonly deps: ContentControllerDeps) {}
+
+  private emitLog(
+    level: LogLevel,
+    event: string,
+    message: string,
+    context?: Record<string, unknown>
+  ): void {
+    const entry = this.logger.log(level, "content", event, message, {
+      provider: this.deps.adapter.provider,
+      context,
+    });
+    this.deps.onLog?.(entry);
+  }
 
   start(): void {
     this.scanAssistantMessages();
     this.observer = new MutationObserver(() => {
       this.scanAssistantMessages();
     });
-    this.observer.observe(this.deps.doc.body, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-    });
+    if (this.deps.doc.body) {
+      this.observer.observe(this.deps.doc.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    } else {
+      this.emitLog("WARN", "missing_body", "document.body not mounted when ContentController.start() ran");
+    }
     this.attachDragDropShield();
+    this.emitLog("INFO", "content_started", `Content shield active on ${this.deps.adapter.provider}`, {
+      composerFound: this.hasComposer(),
+    });
   }
 
   stop(): void {
@@ -85,7 +108,20 @@ export class ContentController {
    * Never clicks send or submits the form.
    */
   insertSafeText(maskedText: string): boolean {
-    return this.deps.adapter.insertSafeText(this.deps.doc, maskedText);
+    const ok = this.deps.adapter.insertSafeText(this.deps.doc, maskedText);
+    if (!ok) {
+      this.emitLog(
+        "WARN",
+        "insert_composer_missing",
+        `Could not locate composer on ${this.deps.adapter.provider} during insertSafeText`,
+        { textLength: maskedText.length }
+      );
+    } else {
+      this.emitLog("INFO", "insert_safe_text", `Inserted masked text into ${this.deps.adapter.provider}`, {
+        textLength: maskedText.length,
+      });
+    }
+    return ok;
   }
 
   hasComposer(): boolean {
@@ -101,10 +137,12 @@ export class ContentController {
   }
 
   captureConversationTurns(): { provider: string; title: string; turns: ThreadTurn[] } {
+    const turns = this.deps.adapter.readConversationTurns(this.deps.doc);
+    this.emitLog("INFO", "capture_thread", `Captured ${turns.length} turns from ${this.deps.adapter.provider}`);
     return {
       provider: this.deps.adapter.provider,
       title: this.deps.doc.title || `${this.deps.adapter.provider} conversation`,
-      turns: this.deps.adapter.readConversationTurns(this.deps.doc),
+      turns,
     };
   }
 
@@ -138,6 +176,10 @@ export class ContentController {
       e.preventDefault();
       e.stopImmediatePropagation();
 
+      this.emitLog("INFO", "drop_intercepted", `Intercepted ${supported.length} dropped file(s) before host upload`, {
+        filenames: supported.map((f) => f.name),
+      });
+
       void Promise.all(
         supported.map(async (file) => ({
           filename: file.name,
@@ -161,11 +203,23 @@ export class ContentController {
             });
           }
         })
-        .catch(() => {});
+        .catch((err: unknown) => {
+          this.emitLog("ERROR", "drop_encode_failed", "Failed to read dropped file bytes", {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
     };
 
     this.deps.doc.addEventListener("dragover", this.dragHandler, true);
     this.deps.doc.addEventListener("drop", this.dropHandler, true);
+  }
+}
+
+function getExtensionVersion(): string {
+  try {
+    return chrome.runtime.getManifest?.()?.version ?? "5.1.0";
+  } catch {
+    return "5.1.0";
   }
 }
 
@@ -184,11 +238,40 @@ function initContentScript(): void {
     return;
   }
 
+  const forwardLog = (entry: StructuredLogEntry): void => {
+    try {
+      const maybePromise = chrome.runtime.sendMessage({ type: "lps:log", entry });
+      if (maybePromise && typeof maybePromise.catch === "function") {
+        maybePromise.catch(() => {
+          // Service worker may be asleep during initial load; entry was already printed to console.
+        });
+      }
+    } catch {
+      // Ignore invalidated extension context during reload.
+    }
+  };
+
   const controller = new ContentController({
     doc: document,
     adapter,
+    onLog: forwardLog,
     sendMessage: (msg) => {
-      chrome.runtime.sendMessage(msg).catch(() => {});
+      try {
+        const maybePromise = chrome.runtime.sendMessage(msg);
+        if (maybePromise && typeof maybePromise.catch === "function") {
+          maybePromise.catch((err: unknown) => {
+            console.warn("[LPS][WARN][content]", "sendMessage failed (sidepanel may be closed)", {
+              type: msg.type,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        }
+      } catch (err) {
+        console.error("[LPS][ERROR][content]", "sendMessage threw synchronously", {
+          type: msg.type,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     },
   });
   globalFlag.__lpsContentInitialized = true;
@@ -200,31 +283,58 @@ function initContentScript(): void {
     }
     const msg = message as Record<string, unknown>;
 
-    if (msg.type === "lps:ping") {
-      sendResponse({
-        ok: true,
+    try {
+      if (msg.type === "lps:ping") {
+        const composerFound = controller.hasComposer();
+        const assistantMessageCount = controller.getAssistantMessageCount();
+        sendResponse({
+          ok: true,
+          provider: adapter.provider,
+          hostname: window.location.hostname,
+          composerFound,
+          assistantMessageCount,
+          version: getExtensionVersion(),
+        });
+        return false;
+      }
+
+      if (msg.type === "lps:insert_safe_text" && typeof msg.text === "string") {
+        const ok = controller.insertSafeText(msg.text);
+        sendResponse({
+          ok,
+          provider: adapter.provider,
+          error: ok ? undefined : `Composer not found on ${adapter.provider} (${window.location.hostname})`,
+        });
+        return false;
+      }
+
+      if (msg.type === "lps:read_composer") {
+        const composerFound = controller.hasComposer();
+        sendResponse({
+          ok: true,
+          provider: adapter.provider,
+          composerFound,
+          text: controller.readComposerText(),
+        });
+        return false;
+      }
+
+      if (msg.type === "lps:capture_thread") {
+        sendResponse({ ok: true, ...controller.captureConversationTurns() });
+        return false;
+      }
+    } catch (err) {
+      const errorMsg = err instanceof Error ? err.message : String(err);
+      forwardLog({
+        id: `log-${Date.now()}-err`,
+        timestamp: new Date().toISOString(),
+        level: "ERROR",
+        scope: "content",
+        event: "message_handler_error",
+        message: `Unhandled error for ${String(msg.type)}: ${errorMsg}`,
         provider: adapter.provider,
-        hostname: window.location.hostname,
-        composerFound: controller.hasComposer(),
-        assistantMessageCount: controller.getAssistantMessageCount(),
-        version: "5.0.0",
       });
-      return false;
-    }
-
-    if (msg.type === "lps:insert_safe_text" && typeof msg.text === "string") {
-      const ok = controller.insertSafeText(msg.text);
-      sendResponse({ ok });
-      return false;
-    }
-
-    if (msg.type === "lps:read_composer") {
-      sendResponse({ ok: true, text: controller.readComposerText() });
-      return false;
-    }
-
-    if (msg.type === "lps:capture_thread") {
-      sendResponse({ ok: true, ...controller.captureConversationTurns() });
+      sendResponse({ ok: false, error: errorMsg, provider: adapter.provider });
       return false;
     }
 

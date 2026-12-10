@@ -9,7 +9,7 @@
   <body>
     <header class="app-header">
       <div class="brand">
-        <span class="shield-badge">LPS v5</span>
+        <span id="ext-version-badge" class="shield-badge">LPS v5.1.0</span>
         <div>
           <h1>Legal Privacy Shield</h1>
           <p class="subtitle">Local-First Native Messaging Firewall</p>
@@ -103,7 +103,7 @@
       <!-- TAB 2: LIVE MIRROR -->
       <section id="tab-mirror" class="tab-panel">
         <div class="section-intro">
-          <p class="muted-note">
+          <p id="mirror-context-label" class="muted-note">
             Isolated <code>chrome-extension://</code> live mirror. Real client names never touch the host LLM DOM.
           </p>
         </div>
@@ -123,7 +123,7 @@
           </select>
           <button id="generate-handoff-btn" class="btn btn-secondary" type="button">Generate Brief</button>
         </div>
-        <p id="checkpoint-meta" class="muted-note">No checkpoint captured in this session yet.</p>
+        <p id="checkpoint-meta" class="muted-note">No checkpoint captured in this tab yet.</p>
         <textarea id="handoff-output" class="code-area" rows="9" readonly placeholder="Generated masked Context Handoff Brief will appear here..."></textarea>
         <div class="button-row">
           <button id="insert-handoff-btn" class="btn btn-primary" type="button">Insert Safe Text</button>
@@ -160,8 +160,17 @@
             <button id="copy-diagnostics-btn" class="btn btn-secondary" type="button">Copy Report</button>
             <button id="reset-case-btn" class="btn btn-danger" type="button">Reset Case Session</button>
           </div>
-          <h3 class="diag-subheading">Recent Activity Log</h3>
-          <pre id="activity-log-output" class="diag-pre diag-log">No events recorded yet.</pre>
+          <div class="toolbar-row">
+            <h3 class="diag-subheading">Structured Logs</h3>
+            <div class="button-row">
+              <select id="log-scope-filter" class="select-input">
+                <option value="tab">Current Tab</option>
+                <option value="all">All Tabs</option>
+              </select>
+              <button id="clear-logs-btn" class="btn btn-ghost" type="button">Clear Logs</button>
+            </div>
+          </div>
+          <pre id="activity-log-output" class="diag-pre diag-log">No structured log events recorded yet.</pre>
         </div>
       </section>
     </main>
