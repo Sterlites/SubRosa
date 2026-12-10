@@ -28,6 +28,35 @@ describe("Exhaustive LLM Site Adapters (Claude, Gemini, ChatGPT)", () => {
     expect(sendSpy).not.toHaveBeenCalled();
   });
 
+  it("ClaudeAdapter replaces ProseMirror contents cleanly on repeated insertions without duplicating text", () => {
+    const adapter = new ClaudeAdapter();
+    const doc = document.implementation.createHTMLDocument("ClaudeProseMirror");
+    doc.body.innerHTML = `
+      <main>
+        <div class="ProseMirror" contenteditable="true"><p>Old draft text</p></div>
+      </main>`;
+
+    const composer = doc.querySelector(".ProseMirror")!;
+    const beforeInputSpy = vi.fn();
+    composer.addEventListener("beforeinput", beforeInputSpy);
+
+    const firstPayload =
+      "[Privacy Notice: Sensitive client identifiers...]\n\nFirst draft for [[PERSON_1]].";
+    const secondPayload =
+      "[Privacy Notice: Sensitive client identifiers...]\n\nInstruction: Summarize this.\n\nSecond draft for [[ORG_1]].";
+
+    expect(adapter.insertSafeText(doc, firstPayload)).toBe(true);
+    expect(adapter.readComposerText(doc)).toBe(firstPayload);
+
+    // Second insertion must cleanly replace the first without stacking/duplicating
+    expect(adapter.insertSafeText(doc, secondPayload)).toBe(true);
+    expect(adapter.readComposerText(doc)).toBe(secondPayload);
+    expect(composer.textContent).not.toContain("Old draft text");
+    expect(composer.textContent).not.toContain("First draft");
+    // Must not dispatch beforeinput (which causes ProseMirror to insert a duplicate copy)
+    expect(beforeInputSpy).not.toHaveBeenCalled();
+  });
+
   it("GeminiAdapter handles rich-textarea Quill editor, multiline insertion, and turn capture", () => {
     const adapter = new GeminiAdapter();
     expect(adapter.matchesHost("gemini.google.com")).toBe(true);

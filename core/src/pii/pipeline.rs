@@ -20,6 +20,17 @@ pub const CHUNK_OVERLAP_CHARS: usize = 150;
 /// Optional preamble prepended when the user toggles `AI Token Note`.
 pub const AI_TOKEN_NOTE_PREAMBLE: &str = "[Privacy Notice: Sensitive client identifiers in this document have been replaced with deterministic placeholders such as [[PERSON_1]], [[ORG_1]], and [[IN_PAN_1]]. Preserve these exact [[LABEL_N]] tokens unchanged in your analysis and draft.]\n\n";
 
+/// Strip any pre-existing AI Token Note preamble blocks so re-sanitizing an already-masked
+/// prompt or chat box is strictly idempotent and never stacks duplicate Privacy Notices.
+pub fn strip_existing_ai_token_note(input: &str) -> String {
+    let core_note = AI_TOKEN_NOTE_PREAMBLE.trim();
+    if !input.contains(core_note) {
+        return input.to_string();
+    }
+    let cleaned = input.replace(core_note, "");
+    cleaned.trim().to_string()
+}
+
 /// Matches pre-existing canonical tokens like `[[PERSON_1]]` so they are never double-masked.
 static RE_EXISTING_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[\[[A-Z][A-Z0-9_]*_[0-9]+\]\]").expect("valid token regex"));
@@ -103,6 +114,8 @@ impl PiiPipeline {
         text: &str,
         include_ai_token_note: bool,
     ) -> CoreResult<AnonymizeResult> {
+        let normalized_owned = strip_existing_ai_token_note(text);
+        let text = normalized_owned.as_str();
         let skip_ranges: Vec<(usize, usize)> = RE_EXISTING_TOKEN
             .find_iter(text)
             .map(|m| (m.start(), m.end()))
@@ -420,4 +433,55 @@ fn build_preview_hint(plaintext: &str) -> String {
     let first = chars[0];
     let last = chars[chars.len() - 1];
     format!("{first}***{last}")
+}
+
+#[cfg(test)]
+mod preamble_idempotency_tests {
+    use super::*;
+    use crate::crypto::SecretKey;
+    use crate::pii::OnnxGlinerEngine;
+    use std::path::Path;
+    use tempfile::tempdir;
+
+    #[test]
+    fn anonymize_text_never_stacks_duplicate_ai_token_note_preambles() {
+        let dir = tempdir().expect("tempdir");
+        let key = SecretKey::new([7u8; 32]);
+        let vault = VaultDb::open(&dir.path().join("vault.db"), key).expect("open vault");
+        let pipeline = PiiPipeline::new(
+            Arc::new(OnnxGlinerEngine::try_load(
+                Path::new("nonexistent.onnx"),
+                false,
+            )),
+            VaultProfile::default(),
+        );
+
+        let first = pipeline
+            .anonymize_text(&vault, "sess-1", "Draft reply for Rajesh Sharma.", true)
+            .expect("first pass");
+        let second = pipeline
+            .anonymize_text(&vault, "sess-1", &first.masked_text, true)
+            .expect("second pass");
+        let third = pipeline
+            .anonymize_text(
+                &vault,
+                "sess-1",
+                &format!("can you summarise {}", second.masked_text),
+                true,
+            )
+            .expect("third pass");
+
+        let core_note = AI_TOKEN_NOTE_PREAMBLE.trim();
+        assert_eq!(first.masked_text.matches(core_note).count(), 1);
+        assert_eq!(second.masked_text.matches(core_note).count(), 1);
+        assert_eq!(third.masked_text.matches(core_note).count(), 1);
+        assert!(third.masked_text.starts_with(core_note));
+        assert!(third.masked_text.contains("can you summarise"));
+
+        // Passing only the preamble with no actual body returns empty text (no empty preamble).
+        let empty = pipeline
+            .anonymize_text(&vault, "sess-1", AI_TOKEN_NOTE_PREAMBLE, true)
+            .expect("empty pass");
+        assert!(empty.masked_text.is_empty());
+    }
 }
