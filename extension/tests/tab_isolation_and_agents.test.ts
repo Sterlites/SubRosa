@@ -7,7 +7,7 @@ import { TabContextStore, resolveAgentProfile } from "../src/sidepanel/tab_conte
 
 function mountSidePanelDom(): void {
   document.body.innerHTML = `
-    <span id="ext-version-badge" class="shield-badge">LPS v5.0.0</span>
+    <span id="ext-version-badge" class="shield-badge">LPS v5.3.0</span>
     <span id="host-status-pill">Connecting...</span>
     <span id="tab-status-banner">Checking active tab...</span>
     <span id="ocr-status-badge">Checking OCR...</span>
@@ -29,6 +29,7 @@ function mountSidePanelDom(): void {
     <span id="preserved-dates-badge">0 dates preserved</span>
     <div id="pills-review"></div>
     <textarea id="text-review" class="hidden"></textarea>
+    <input id="user-prompt-input" type="text" value="" />
     <button id="insert-safe-btn" type="button" disabled>Insert into Chat</button>
     <button id="safe-copy-masked-btn" type="button" disabled>Safe Copy</button>
     <button id="clear-review-btn" type="button">Clear</button>
@@ -99,23 +100,44 @@ describe("Per-Tab Context Isolation & Contextual Agent Adaptation", () => {
     });
   });
 
-  it("isolates TabContextStore state per tabId and cleans up closed tabs", () => {
+  it("isolates TabContextStore state per tabId (including userPrompt) and cleans up closed tabs", () => {
     const store = new TabContextStore();
     const claude = store.setActiveTab(101, "https://claude.ai/chat/1");
     claude.maskedText = "Claude [[PERSON_1]]";
     claude.rawInput = "Claude raw";
+    claude.userPrompt = "Summarize the notice";
 
     const gemini = store.setActiveTab(202, "https://gemini.google.com/app/2");
     expect(gemini.maskedText).toBe("");
     expect(gemini.rawInput).toBe("");
+    expect(gemini.userPrompt).toBe("");
     gemini.maskedText = "Gemini [[ORG_1]]";
+    gemini.userPrompt = "List key dates";
 
     expect(store.getTab(101)?.maskedText).toBe("Claude [[PERSON_1]]");
+    expect(store.getTab(101)?.userPrompt).toBe("Summarize the notice");
     expect(store.getTab(202)?.maskedText).toBe("Gemini [[ORG_1]]");
+    expect(store.getTab(202)?.userPrompt).toBe("List key dates");
 
     store.removeTab(202);
     expect(store.getTab(202)).toBeUndefined();
     expect(store.getTab(101)?.maskedText).toBe("Claude [[PERSON_1]]");
+  });
+
+  it("composeFinalSendText places Instruction below Privacy Notice and preserves clean output", async () => {
+    const { composeFinalSendText } = await import("../src/sidepanel/main.js");
+
+    const withNotice =
+      "[Privacy Notice: Sensitive client identifiers...]\n\nAgreement between [[PERSON_1]] and [[ORG_1]].";
+    expect(composeFinalSendText("", withNotice)).toBe(withNotice);
+    expect(composeFinalSendText("Summarize risks", withNotice)).toBe(
+      "[Privacy Notice: Sensitive client identifiers...]\n\nInstruction: Summarize risks\n\nAgreement between [[PERSON_1]] and [[ORG_1]]."
+    );
+
+    const withoutNotice = "Agreement between [[PERSON_1]] and [[ORG_1]].";
+    expect(composeFinalSendText("Draft reply", withoutNotice)).toBe(
+      "Instruction: Draft reply\n\nAgreement between [[PERSON_1]] and [[ORG_1]]."
+    );
   });
 
   it("E2E: interacts with Claude, switches across Gemini/ChatGPT/unsupported tabs with full isolation & structured logs", async () => {
@@ -151,7 +173,7 @@ describe("Per-Tab Context Isolation & Contextual Agent Adaptation", () => {
 
     (globalThis as Record<string, unknown>).chrome = {
       runtime: {
-        getManifest: () => ({ version: "5.1.0" }),
+        getManifest: () => ({ version: "5.3.0" }),
         onMessage: {
           addListener: vi.fn((cb) => {
             runtimeOnMessageCb = cb;
@@ -264,7 +286,7 @@ describe("Per-Tab Context Isolation & Contextual Agent Adaptation", () => {
               provider: ctrl.captureConversationTurns().provider,
               composerFound: ctrl.hasComposer(),
               assistantMessageCount: ctrl.getAssistantMessageCount(),
-              version: "5.1.0",
+              version: "5.3.0",
             };
           }
           if (msg.type === "lps:insert_safe_text" && typeof msg.text === "string") {
@@ -304,9 +326,9 @@ describe("Per-Tab Context Isolation & Contextual Agent Adaptation", () => {
     await flushUi();
 
     // 1. Live manifest version is stamped into header badge
-    expect(document.getElementById("ext-version-badge")!.textContent).toBe("LPS v5.1.0");
+    expect(document.getElementById("ext-version-badge")!.textContent).toBe("LPS v5.3.0");
 
-    // 2. Claude Tab (101) contextual UI + Mask + Insert into real Claude ProseMirror DOM
+    // 2. Claude Tab (101) contextual UI + Mask + Optional Instruction + Insert into real Claude ProseMirror DOM
     expect(document.getElementById("tab-status-banner")!.textContent).toBe(
       "Claude • Tab #101 • Ready"
     );
@@ -314,13 +336,20 @@ describe("Per-Tab Context Isolation & Contextual Agent Adaptation", () => {
     expect(document.getElementById("sanitize-chatbox-btn")!.textContent).toBe("Sanitize Claude Box");
 
     const rawInput = document.getElementById("raw-input") as HTMLTextAreaElement;
+    const promptInput = document.getElementById("user-prompt-input") as HTMLInputElement;
     rawInput.value = "Draft notice for Aarav Sharma.";
     rawInput.dispatchEvent(new Event("input"));
     document.getElementById("mask-text-btn")!.click();
     await flushUi();
 
+    promptInput.value = "Summarize the key legal obligations.";
+    promptInput.dispatchEvent(new Event("input"));
+
     document.getElementById("insert-safe-btn")!.click();
     await flushUi();
+    expect(claudeDoc.querySelector(".ProseMirror")!.textContent).toContain(
+      "Instruction: Summarize the key legal obligations."
+    );
     expect(claudeDoc.querySelector(".ProseMirror")!.textContent).toContain("[[PERSON_1]]");
     expect(claudeDoc.querySelector(".ProseMirror")!.textContent).not.toContain("Aarav Sharma");
 
@@ -347,6 +376,7 @@ describe("Per-Tab Context Isolation & Contextual Agent Adaptation", () => {
     );
     expect(document.getElementById("insert-safe-btn")!.textContent).toBe("Insert into Gemini");
     expect(rawInput.value).toBe("");
+    expect(promptInput.value).toBe("");
     expect((document.getElementById("text-review") as HTMLTextAreaElement).value).toBe("");
     // Tab 101's Live Mirror must NOT bleed into Tab 202
     expect(document.getElementById("mirror-list")!.textContent).not.toContain("Aarav Sharma");
@@ -396,11 +426,12 @@ describe("Per-Tab Context Isolation & Contextual Agent Adaptation", () => {
     );
     expect((document.getElementById("capture-thread-btn") as HTMLButtonElement).disabled).toBe(true);
 
-    // 6. Switch back to Claude Tab (101) -> original state + background delta are intact!
+    // 6. Switch back to Claude Tab (101) -> original state + prompt + background delta are intact!
     activeTabId = 101;
     onActivatedCb!({ tabId: 101 });
     await flushUi();
     expect(rawInput.value).toBe("Draft notice for Aarav Sharma.");
+    expect(promptInput.value).toBe("Summarize the key legal obligations.");
     expect((document.getElementById("text-review") as HTMLTextAreaElement).value).toContain(
       "[[PERSON_1]]"
     );

@@ -23,6 +23,7 @@ export interface TabContextState {
   composerFound: boolean;
   assistantMessageCount: number;
   rawInput: string;
+  userPrompt: string;
   maskedText: string;
   entities: AnonymizeResult["entities"];
   preservedDatesCount: number;
@@ -151,6 +152,7 @@ export class TabContextStore {
         composerFound: false,
         assistantMessageCount: 0,
         rawInput: "",
+        userPrompt: "",
         maskedText: "",
         entities: [],
         preservedDatesCount: 0,
@@ -215,6 +217,7 @@ export class TabContextStore {
   clearAll(): void {
     for (const ctx of this.tabs.values()) {
       ctx.rawInput = "";
+      ctx.userPrompt = "";
       ctx.maskedText = "";
       ctx.entities = [];
       ctx.preservedDatesCount = 0;
