@@ -243,7 +243,7 @@ impl PiiPipeline {
         }
         masked_body.push_str(&text[cursor..]);
 
-        let masked_text = if include_ai_token_note {
+        let masked_text = if include_ai_token_note && !masked_body.trim().is_empty() {
             let offset = AI_TOKEN_NOTE_PREAMBLE.encode_utf16().count();
             for ent in &mut entities {
                 ent.start += offset;

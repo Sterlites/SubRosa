@@ -166,6 +166,11 @@ function initContentScript(): void {
     return;
   }
 
+  const globalFlag = window as unknown as { __lpsContentInitialized?: boolean };
+  if (globalFlag.__lpsContentInitialized) {
+    return;
+  }
+
   const adapter = resolveAdapterForHost(window.location.hostname);
   if (!adapter) {
     return;
@@ -178,6 +183,7 @@ function initContentScript(): void {
       chrome.runtime.sendMessage(msg).catch(() => {});
     },
   });
+  globalFlag.__lpsContentInitialized = true;
   controller.start();
 
   chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
