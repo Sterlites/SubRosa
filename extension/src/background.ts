@@ -64,7 +64,6 @@ export class NativeMessagingManager {
 
     const port = this.deps.connectNative(NATIVE_HOST_NAME);
     this.port = port;
-    this.reconnectAttempts = 0;
     this.reconnectScheduled = false;
 
     port.onMessage.addListener((raw: unknown) => {
@@ -137,6 +136,9 @@ export class NativeMessagingManager {
       return;
     }
 
+    // Only reset reconnect backoff once the host proves it is alive with a valid frame.
+    this.reconnectAttempts = 0;
+
     if (msg.kind === "stream") {
       for (const listener of this.streamListeners) {
         listener(msg);
@@ -185,6 +187,22 @@ export class NativeMessagingManager {
 }
 
 /**
+ * Enforce that only isolated extension pages (e.g. `chrome.sidePanel`) can invoke
+ * `lps:native_request`. Content scripts on host LLM tabs must never access the native
+ * vault or de-anonymization endpoints.
+ */
+export function isAuthorizedNativeSender(
+  sender: { id?: string; url?: string; tab?: unknown } | undefined,
+  expectedExtensionId: string,
+  extensionBaseUrl: string
+): boolean {
+  if (!sender || sender.id !== expectedExtensionId || sender.tab !== undefined) {
+    return false;
+  }
+  return typeof sender.url === "string" && sender.url.startsWith(extensionBaseUrl);
+}
+
+/**
  * Wire Chrome Manifest V3 service worker runtime listeners when running inside Chromium.
  */
 function initChromeServiceWorker(): void {
@@ -208,7 +226,9 @@ function initChromeServiceWorker(): void {
       .catch(() => {});
   }
 
-  chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
+  const extensionBaseUrl = chrome.runtime.getURL("");
+
+  chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
     if (!message || typeof message !== "object" || !("type" in message)) {
       return false;
     }
@@ -216,6 +236,14 @@ function initChromeServiceWorker(): void {
     const msg = message as Record<string, unknown>;
 
     if (msg.type === "lps:native_request" && msg.request) {
+      if (!isAuthorizedNativeSender(sender, chrome.runtime.id, extensionBaseUrl)) {
+        sendResponse({
+          ok: false,
+          error: "Unauthorized sender: native vault requests are restricted to extension pages",
+        });
+        return false;
+      }
+
       manager
         .sendRequest(msg.request as RequestEnvelope)
         .then((response) => sendResponse({ ok: true, response }))
@@ -228,12 +256,9 @@ function initChromeServiceWorker(): void {
       return true;
     }
 
-    // Relay read-only masked assistant deltas and isolated dropped files to sidepanel.
-    if (msg.type === "lps:assistant_delta" || msg.type === "lps:dropped_file") {
-      chrome.runtime.sendMessage(msg).catch(() => {});
-      return false;
-    }
-
+    // Content-script events (`lps:assistant_delta`, `lps:dropped_file`, `lps:dropped_files`)
+    // are already delivered directly to open extension pages by `chrome.runtime.sendMessage`;
+    // do not re-broadcast them from the service worker (which would duplicate delivery).
     return false;
   });
 }

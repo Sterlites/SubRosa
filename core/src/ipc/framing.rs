@@ -20,14 +20,29 @@ pub const MAX_CHUNK_PAYLOAD_BYTES: usize = 640 * 1024;
 /// Maximum reassembled message size allowed (32 MiB) to defend against memory exhaustion.
 pub const MAX_REASSEMBLED_BYTES: usize = 32 * 1024 * 1024;
 
+/// Maximum chunk count permitted for a single transfer to defend against huge Vec pre-allocation.
+pub const MAX_CHUNKS_PER_TRANSFER: u32 = 256;
+
+/// Maximum concurrent incomplete transfers buffered in memory.
+pub const MAX_PENDING_TRANSFERS: usize = 32;
+
 /// Read a single 4-byte little-endian length-prefixed Native Messaging raw JSON frame.
 /// Returns `Ok(None)` on clean EOF.
 pub fn read_raw_frame<R: Read>(reader: &mut R) -> CoreResult<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
-    match reader.read_exact(&mut len_buf) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(CoreError::Io(err)),
+    let mut read_so_far = 0usize;
+    while read_so_far < 4 {
+        match reader.read(&mut len_buf[read_so_far..]) {
+            Ok(0) if read_so_far == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(CoreError::Ipc(format!(
+                    "Truncated Native Messaging frame header ({read_so_far}/4 bytes)"
+                )));
+            }
+            Ok(n) => read_so_far += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(CoreError::Io(err)),
+        }
     }
 
     let len = u32::from_le_bytes(len_buf) as usize;
@@ -114,6 +129,12 @@ impl ChunkReassembler {
                 "ChunkFrame total_chunks must be >= 1".into(),
             ));
         }
+        if frame.total_chunks > MAX_CHUNKS_PER_TRANSFER {
+            return Err(CoreError::Ipc(format!(
+                "ChunkFrame total_chunks {} exceeds maximum allowed {}",
+                frame.total_chunks, MAX_CHUNKS_PER_TRANSFER
+            )));
+        }
         if frame.chunk_index >= frame.total_chunks {
             return Err(CoreError::Ipc(format!(
                 "Chunk index {} out of bounds for total_chunks {}",
@@ -124,6 +145,14 @@ impl ChunkReassembler {
         let decoded = BASE64
             .decode(frame.data_b64.as_bytes())
             .map_err(|e| CoreError::Ipc(format!("Invalid base64 in ChunkFrame: {e}")))?;
+
+        if !self.pending.contains_key(&frame.transfer_id)
+            && self.pending.len() >= MAX_PENDING_TRANSFERS
+        {
+            return Err(CoreError::Ipc(format!(
+                "Too many concurrent pending chunk transfers (max {MAX_PENDING_TRANSFERS})"
+            )));
+        }
 
         let entry = self
             .pending

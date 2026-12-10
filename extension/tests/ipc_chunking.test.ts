@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { NativeMessagingManager, type NativePortLike } from "../src/background.js";
+import { isAuthorizedNativeSender, NativeMessagingManager, type NativePortLike } from "../src/background.js";
 import { encodeWireFrames, MAX_NATIVE_MESSAGE_BYTES } from "../src/shared/chunking.js";
 import type { HostMessage, RequestEnvelope, StreamEvent, WireFrame } from "../src/shared/types.js";
 
@@ -218,5 +218,78 @@ describe("NativeMessagingManager IPC, <1MB chunking, streaming & reconnect", () 
 
     const healthResp = await nextReq;
     expect(healthResp.ok).toBe(true);
+  });
+
+  it("backs off exponentially across consecutive immediate disconnects and resets after a valid frame", () => {
+    const ports: MockNativePort[] = [];
+    const delays: number[] = [];
+    const callbacks: Array<() => void> = [];
+
+    const manager = new NativeMessagingManager({
+      connectNative: () => {
+        const p = new MockNativePort();
+        ports.push(p);
+        return p;
+      },
+      scheduleReconnect: (fn, delayMs) => {
+        delays.push(delayMs);
+        callbacks.push(fn);
+      },
+    });
+
+    manager.connect();
+    ports[0]!.emitDisconnect();
+    callbacks[0]!();
+    ports[1]!.emitDisconnect();
+    callbacks[1]!();
+    ports[2]!.emitDisconnect();
+
+    expect(delays).toEqual([500, 1000, 2000]);
+
+    // After reconnect receives a valid host frame, backoff resets to 500ms.
+    callbacks[2]!();
+    ports[3]!.emitMessage({
+      frame_type: "single",
+      payload: {
+        kind: "stream",
+        request_id: "r-ok",
+        stage: "complete",
+        percent: 100,
+        message: "ok",
+      } satisfies HostMessage,
+    });
+    ports[3]!.emitDisconnect();
+    expect(delays[3]).toBe(500);
+  });
+
+  it("restricts native vault requests to isolated extension pages only", () => {
+    const extId = "abcdefghijklmnopabcdefghijklmnop";
+    const baseUrl = `chrome-extension://${extId}/`;
+
+    expect(
+      isAuthorizedNativeSender(
+        { id: extId, url: `${baseUrl}sidepanel/index.html` },
+        extId,
+        baseUrl
+      )
+    ).toBe(true);
+
+    // Content script on a host LLM tab has `sender.tab` set and an https:// URL -> must be rejected.
+    expect(
+      isAuthorizedNativeSender(
+        { id: extId, url: "https://gemini.google.com/app", tab: { id: 1 } },
+        extId,
+        baseUrl
+      )
+    ).toBe(false);
+
+    // Different extension ID -> must be rejected.
+    expect(
+      isAuthorizedNativeSender(
+        { id: "other-ext-id", url: `${baseUrl}sidepanel/index.html` },
+        extId,
+        baseUrl
+      )
+    ).toBe(false);
   });
 });

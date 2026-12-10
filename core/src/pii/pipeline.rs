@@ -211,8 +211,9 @@ impl PiiPipeline {
             span_tokens.iter().map(|(s, _)| s.clone()).collect();
         let preserved_dates_count = count_operational_dates(text, &all_masked_spans);
 
-        // Rebuild masked text and compute output coordinates for UI pill rendering.
+        // Rebuild masked text and compute UTF-16 code-unit coordinates for JS/DOM pill rendering.
         let mut masked_body = String::with_capacity(text.len());
+        let mut utf16_len = 0usize;
         let mut entities = Vec::with_capacity(span_tokens.len());
         let mut cursor = 0usize;
 
@@ -220,10 +221,14 @@ impl PiiPipeline {
             if span.start < cursor {
                 continue;
             }
-            masked_body.push_str(&text[cursor..span.start]);
-            let out_start = masked_body.len();
+            let prefix = &text[cursor..span.start];
+            masked_body.push_str(prefix);
+            utf16_len += prefix.encode_utf16().count();
+
+            let out_start = utf16_len;
             masked_body.push_str(&token);
-            let out_end = masked_body.len();
+            utf16_len += token.encode_utf16().count();
+            let out_end = utf16_len;
 
             entities.push(DetectedEntityDto {
                 token,
@@ -239,7 +244,7 @@ impl PiiPipeline {
         masked_body.push_str(&text[cursor..]);
 
         let masked_text = if include_ai_token_note {
-            let offset = AI_TOKEN_NOTE_PREAMBLE.len();
+            let offset = AI_TOKEN_NOTE_PREAMBLE.encode_utf16().count();
             for ent in &mut entities {
                 ent.start += offset;
                 ent.end += offset;

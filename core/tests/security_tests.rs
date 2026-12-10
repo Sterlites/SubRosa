@@ -171,3 +171,130 @@ fn end_to_end_native_messaging_loop_streams_progress_and_handles_safe_copy() {
         other => panic!("unexpected SafeCopy response: {other:?}"),
     }
 }
+
+#[test]
+fn utf16_entity_offsets_align_with_multibyte_indian_legal_text() {
+    let dir = tempdir().expect("tempdir");
+    let vault = VaultDb::open(&dir.path().join("vault.db"), SecretKey::new([0x44u8; 32]))
+        .expect("open vault");
+    let pipeline = legal_privacy_shield_core::pii::PiiPipeline::new(
+        Arc::new(MockNerEngine::default()),
+        VaultProfile::default(),
+    );
+
+    let text = "Fee: ₹5,00,000 — §12 notice for श्री Mr. Rajesh Sharma (PAN: ABCDE1234F).";
+    for include_note in [false, true] {
+        let res = pipeline
+            .anonymize_text(&vault, "sess-utf16", text, include_note)
+            .expect("anonymize utf16");
+        assert!(!res.entities.is_empty());
+
+        let utf16: Vec<u16> = res.masked_text.encode_utf16().collect();
+        for ent in &res.entities {
+            let sliced =
+                String::from_utf16(&utf16[ent.start..ent.end]).expect("valid UTF-16 slice");
+            assert_eq!(
+                sliced, ent.token,
+                "UTF-16 slice mismatch for token {} (include_note={include_note})",
+                ent.token
+            );
+        }
+    }
+}
+
+#[test]
+fn chunk_reassembler_enforces_chunk_and_pending_limits_and_truncated_header_errors() {
+    use legal_privacy_shield_core::ipc::{
+        ChunkFrame, MAX_CHUNKS_PER_TRANSFER, MAX_PENDING_TRANSFERS, read_raw_frame,
+    };
+
+    let mut reassembler = ChunkReassembler::new();
+    let huge = ChunkFrame {
+        transfer_id: "tx-huge".to_string(),
+        chunk_index: 0,
+        total_chunks: MAX_CHUNKS_PER_TRANSFER + 1,
+        data_b64: String::new(),
+    };
+    assert!(reassembler.push(huge).is_err());
+
+    for i in 0..MAX_PENDING_TRANSFERS {
+        let frame = ChunkFrame {
+            transfer_id: format!("tx-{i}"),
+            chunk_index: 0,
+            total_chunks: 2,
+            data_b64: "YQ==".to_string(),
+        };
+        assert!(reassembler.push(frame).expect("push pending").is_none());
+    }
+
+    let overflow = ChunkFrame {
+        transfer_id: "tx-overflow".to_string(),
+        chunk_index: 0,
+        total_chunks: 2,
+        data_b64: "YQ==".to_string(),
+    };
+    assert!(reassembler.push(overflow).is_err());
+
+    let mut truncated = Cursor::new(vec![0x10u8, 0x00u8]);
+    assert!(read_raw_frame(&mut truncated).is_err());
+
+    let mut empty = Cursor::new(Vec::<u8>::new());
+    assert!(read_raw_frame(&mut empty).expect("clean eof").is_none());
+}
+
+#[test]
+fn strip_pdf_metadata_blanks_title_escaped_parens_hex_and_xmp_preserving_len() {
+    use legal_privacy_shield_core::pdf::strip_pdf_metadata_in_memory;
+
+    let raw = br#"%PDF-1.7
+<< /Title (Confidential Brief) /Author (Rajesh \(Senior\) Sharma) /Subject <FEFF005300650063> >>
+<x:xmpmeta xmlns:x="adobe:ns:meta/"><dc:creator>Ananya Deshmukh</dc:creator></x:xmpmeta>
+%%EOF"#;
+    let stripped = strip_pdf_metadata_in_memory(raw);
+    assert_eq!(stripped.len(), raw.len(), "byte offsets must be preserved");
+
+    let text = String::from_utf8_lossy(&stripped);
+    for leaked in [
+        "Confidential Brief",
+        "Rajesh",
+        "Senior",
+        "Sharma",
+        "FEFF005300650063",
+        "Ananya Deshmukh",
+    ] {
+        assert!(!text.contains(leaked), "Metadata '{leaked}' leaked: {text}");
+    }
+}
+
+#[test]
+fn vault_upsert_updates_token_prefix_on_type_change_and_rejects_duplicate_plaintext() {
+    let dir = tempdir().expect("tempdir");
+    let vault = VaultDb::open(&dir.path().join("vault.db"), SecretKey::new([0x77u8; 32]))
+        .expect("open vault");
+
+    let p1 = vault
+        .get_or_create_token("sess-up", "PERSON", "Acme Holdings")
+        .expect("create p1");
+    let p2 = vault
+        .get_or_create_token("sess-up", "PERSON", "Rajesh Sharma")
+        .expect("create p2");
+
+    // Reclassify p1 from PERSON to ORG -> token prefix should update to [[ORG_1]].
+    let updated = vault
+        .upsert_mapping("sess-up", Some(&p1), "ORG", "Acme Holdings")
+        .expect("reclassify");
+    assert_eq!(updated.entity_type, "ORG");
+    assert_eq!(updated.token, "[[ORG_1]]");
+    assert!(
+        vault
+            .get_entry_by_token("sess-up", &p1)
+            .expect("old gone")
+            .is_none()
+    );
+
+    // Attempting to overwrite p2 with plaintext already owned by [[ORG_1]] returns clean InvalidRequest.
+    let err = vault
+        .upsert_mapping("sess-up", Some(&p2), "PERSON", "Acme Holdings")
+        .expect_err("duplicate plaintext must error cleanly");
+    assert!(err.to_string().contains("already mapped"));
+}
