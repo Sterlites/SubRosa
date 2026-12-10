@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Legal Privacy Shield v5",
-  "version": "5.1.0",
+  "version": "5.2.0",
   "description": "100% local-first legal PII firewall with SQLCipher vault, persistent Native Messaging, per-tab agent isolation, and structured diagnostics.",
   "key": "__EXTENSION_PUBLIC_KEY__",
   "permissions": [
@@ -36,7 +36,9 @@
         "https://chatgpt.com/*",
         "https://chat.openai.com/*"
       ],
-      "js": ["dist/content.js"],
+      "js": [
+        "dist/content.js"
+      ],
       "run_at": "document_idle"
     }
   ],

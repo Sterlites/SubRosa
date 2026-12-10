@@ -1,3 +1,4 @@
+import type { EngineLifecycleState } from "../background.js";
 import { base64ToBytes, bytesToBase64 } from "../shared/chunking.js";
 import {
   StructuredLogger,
@@ -61,6 +62,85 @@ let tabUpdatedListener:
 let tabRemovedListener: ((tabId: number) => void) | null = null;
 let wiredRoot: HTMLElement | null = null;
 let lastHealthReport: Record<string, unknown> | null = null;
+let engineState: EngineLifecycleState = {
+  status: "starting",
+  connected: false,
+  manuallyStopped: false,
+  reconnectAttempts: 0,
+  lastError: null,
+  startedAt: null,
+};
+
+function applyEngineStateUi(state: EngineLifecycleState): void {
+  engineState = state;
+  const pill = document.getElementById("host-status-pill");
+  const toggleBtn = document.getElementById("engine-toggle-btn") as HTMLButtonElement | null;
+  const hostVersion =
+    typeof lastHealthReport?.version === "string" ? lastHealthReport.version : null;
+
+  if (pill) {
+    if (state.status === "running") {
+      pill.textContent = hostVersion ? `Host Ready (${hostVersion})` : "Engine Running";
+      pill.className = "status-pill status-ok";
+    } else if (state.status === "starting") {
+      pill.textContent = "Starting...";
+      pill.className = "status-pill status-warn";
+    } else if (state.status === "reconnecting") {
+      pill.textContent = "Reconnecting...";
+      pill.className = "status-pill status-warn";
+    } else if (state.status === "stopped") {
+      pill.textContent = "Engine Stopped";
+      pill.className = "status-pill status-idle";
+    } else {
+      pill.textContent = "Host Offline";
+      pill.className = "status-pill status-err";
+    }
+  }
+
+  if (toggleBtn) {
+    const isStoppedOrErr = state.status === "stopped" || state.status === "error";
+    toggleBtn.textContent = isStoppedOrErr ? "Start Engine" : "Stop";
+    toggleBtn.classList.toggle("btn-engine-start", isStoppedOrErr);
+    toggleBtn.classList.toggle("btn-engine-stop", !isStoppedOrErr);
+    toggleBtn.title = isStoppedOrErr
+      ? "Start the local privacy engine in the background"
+      : "Stop the local privacy engine to free memory";
+  }
+}
+
+async function sendEngineControl(
+  type: "lps:engine_status" | "lps:engine_start" | "lps:engine_stop" | "lps:engine_restart"
+): Promise<EngineLifecycleState | null> {
+  if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) {
+    return null;
+  }
+  try {
+    const resp = (await chrome.runtime.sendMessage({ type })) as
+      | { ok?: boolean; state?: EngineLifecycleState; error?: string }
+      | undefined;
+    if (resp?.state) {
+      applyEngineStateUi(resp.state);
+      return resp.state;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function bootstrapEngineOnOpen(): Promise<void> {
+  const current = await sendEngineControl("lps:engine_status");
+  if (current?.manuallyStopped) {
+    logEvent("INFO", "engine_kept_stopped", "Engine is manually stopped; click Start Engine to resume");
+    return;
+  }
+  if (current && !current.connected) {
+    logEvent("INFO", "engine_autostart", "Auto-starting local privacy engine on extension open");
+    await sendEngineControl("lps:engine_start");
+  }
+  await refreshHealth();
+  await refreshVault();
+}
 
 export function getTabContextStore(): TabContextStore {
   return tabStore;
@@ -72,9 +152,9 @@ export function getStructuredLogger(): StructuredLogger {
 
 function getExtensionVersion(): string {
   try {
-    return chrome.runtime.getManifest?.()?.version ?? "5.1.0";
+    return chrome.runtime.getManifest?.()?.version ?? "5.2.0";
   } catch {
-    return "5.1.0";
+    return "5.2.0";
   }
 }
 
@@ -762,8 +842,13 @@ async function refreshHealth(): Promise<void> {
     if (resp.data?.type === "health") {
       const h = resp.data.value;
       lastHealthReport = h as unknown as Record<string, unknown>;
-      pill.textContent = `Host Ready (${h.version})`;
-      pill.className = "status-pill status-ok";
+      applyEngineStateUi({
+        ...engineState,
+        status: "running",
+        connected: true,
+        manuallyStopped: false,
+        lastError: null,
+      });
       out.textContent = JSON.stringify(
         { extension_version: getExtensionVersion(), host: h },
         null,
@@ -788,8 +873,12 @@ async function refreshHealth(): Promise<void> {
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    pill.textContent = "Host Offline";
-    pill.className = "status-pill status-err";
+    applyEngineStateUi({
+      ...engineState,
+      status: engineState.manuallyStopped ? "stopped" : "error",
+      connected: false,
+      lastError: msg,
+    });
     out.textContent = msg;
     logEvent("ERROR", "host_health_failed", msg);
   }
@@ -1207,6 +1296,32 @@ export function wireUi(): void {
       .then(() => showToast("Copied diagnostics + structured logs to clipboard"));
   });
 
+  document.getElementById("engine-toggle-btn")?.addEventListener("click", () => {
+    const isStoppedOrErr = engineState.status === "stopped" || engineState.status === "error";
+    if (isStoppedOrErr) {
+      logEvent("INFO", "engine_start_click", "User clicked Start Engine");
+      void sendEngineControl("lps:engine_start").then(async () => {
+        await refreshHealth();
+        await refreshVault();
+        showToast("Local privacy engine started");
+      });
+    } else {
+      logEvent("INFO", "engine_stop_click", "User clicked Stop Engine");
+      void sendEngineControl("lps:engine_stop").then(() => {
+        showToast("Local privacy engine stopped");
+      });
+    }
+  });
+
+  document.getElementById("restart-engine-btn")?.addEventListener("click", () => {
+    logEvent("INFO", "engine_restart_click", "User clicked Restart Engine");
+    void sendEngineControl("lps:engine_restart").then(async () => {
+      await refreshHealth();
+      await refreshVault();
+      showToast("Local privacy engine restarted");
+    });
+  });
+
   byId<HTMLButtonElement>("check-health-btn").addEventListener("click", () => {
     void refreshHealth();
   });
@@ -1242,6 +1357,8 @@ export function wireUi(): void {
 
       if (msg.type === "lps:stream" && msg.event) {
         updateProgress(msg.event as StreamEvent);
+      } else if (msg.type === "lps:engine_state" && msg.state && typeof msg.state === "object") {
+        applyEngineStateUi(msg.state as EngineLifecycleState);
       } else if (msg.type === "lps:log_entry" && msg.entry && typeof msg.entry === "object") {
         structuredLogger.ingest(msg.entry as StructuredLogEntry);
         renderStructuredLogs();
@@ -1322,11 +1439,19 @@ export function wireUi(): void {
     }
   }
 
+  engineState = {
+    status: "starting",
+    connected: false,
+    manuallyStopped: false,
+    reconnectAttempts: 0,
+    lastError: null,
+    startedAt: null,
+  };
+  applyEngineStateUi(engineState);
   renderMaskedReview();
   renderMirrorList();
   renderStructuredLogs();
-  void refreshHealth();
-  void refreshVault();
+  void bootstrapEngineOnOpen();
   void syncBackgroundLogs();
   void refreshActiveTabContext();
 }
