@@ -52,6 +52,10 @@ export class ChatGptAdapter implements SiteAdapter {
     );
   }
 
+  hasComposer(doc: Document): boolean {
+    return this.getComposer(doc) !== null;
+  }
+
   readComposerText(doc: Document): string {
     return readFromComposerElement(this.getComposer(doc));
   }

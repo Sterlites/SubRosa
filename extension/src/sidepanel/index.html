@@ -152,12 +152,16 @@
         <div id="vault-list" class="vault-list"></div>
 
         <div class="diagnostics-card">
-          <h2>Engine Diagnostics</h2>
+          <h2>Engine &amp; Extension Diagnostics</h2>
           <pre id="diagnostics-output" class="diag-pre">Loading health...</pre>
           <div class="button-row">
+            <button id="run-diagnostics-btn" class="btn btn-primary" type="button">Run Self-Test</button>
             <button id="check-health-btn" class="btn btn-secondary" type="button">Check Health</button>
+            <button id="copy-diagnostics-btn" class="btn btn-secondary" type="button">Copy Report</button>
             <button id="reset-case-btn" class="btn btn-danger" type="button">Reset Case Session</button>
           </div>
+          <h3 class="diag-subheading">Recent Activity Log</h3>
+          <pre id="activity-log-output" class="diag-pre diag-log">No events recorded yet.</pre>
         </div>
       </section>
     </main>

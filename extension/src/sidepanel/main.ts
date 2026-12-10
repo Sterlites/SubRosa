@@ -45,6 +45,20 @@ let progressHideTimer: number | null = null;
 let toastHideTimer: number | null = null;
 let runtimeMessageListener: ((message: unknown) => void) | null = null;
 let wiredRoot: HTMLElement | null = null;
+const activityLog: string[] = [];
+let lastHealthReport: Record<string, unknown> | null = null;
+
+function logActivity(level: "INFO" | "WARN" | "ERR", message: string): void {
+  const ts = new Date().toISOString().slice(11, 19);
+  activityLog.push(`[${ts}] [${level}] ${message}`);
+  if (activityLog.length > 30) {
+    activityLog.shift();
+  }
+  const logEl = document.getElementById("activity-log-output");
+  if (logEl) {
+    logEl.textContent = activityLog.join("\n");
+  }
+}
 
 function byId<T extends HTMLElement>(id: string): T {
   const el = document.getElementById(id);
@@ -133,10 +147,12 @@ export async function sendToActiveTab<T = unknown>(
     return (await chrome.tabs.sendMessage(tabId, message)) as T;
   } catch (err) {
     if (isMissingReceiverError(err) && chrome.scripting?.executeScript) {
+      logActivity("WARN", `Content script not loaded on tab ${tabId}; auto-injecting dist/content.js`);
       await chrome.scripting.executeScript({
         target: { tabId },
         files: ["dist/content.js"],
       });
+      logActivity("INFO", `Injected dist/content.js into tab ${tabId}; retrying ${String(message.type ?? "")}`);
       return (await chrome.tabs.sendMessage(tabId, message)) as T;
     }
     if (isMissingReceiverError(err)) {
@@ -208,6 +224,7 @@ export function failProgress(errorMessage: string): void {
   label.textContent = errorMessage;
   pct.textContent = "Failed";
   fill.style.width = "100%";
+  logActivity("ERR", errorMessage);
   showToast(errorMessage, true);
 }
 
@@ -501,9 +518,11 @@ async function refreshHealth(): Promise<void> {
     const resp = await sendNative({ action: "health" });
     if (resp.data?.type === "health") {
       const h = resp.data.value;
+      lastHealthReport = h as unknown as Record<string, unknown>;
       pill.textContent = `Host Ready (${h.version})`;
       pill.className = "status-pill status-ok";
       out.textContent = JSON.stringify(h, null, 2);
+      logActivity("INFO", `Host ready v${h.version} (ner=${h.ner_backend}, ocr=${h.ocr_backend})`);
       const ocrBadge = document.getElementById("ocr-status-badge");
       if (ocrBadge) {
         if (h.ocr_backend === "paddleocr_v4_onnx") {
@@ -780,6 +799,70 @@ export function wireUi(): void {
       showToast(`Added ${term} to encrypted Vault`);
       return refreshVault();
     });
+  });
+
+  const runDiagnosticsSelfTest = async (): Promise<void> => {
+    const out = byId<HTMLPreElement>("diagnostics-output");
+    logActivity("INFO", "Running end-to-end diagnostics self-test...");
+    await refreshHealth();
+
+    let activeTabUrl = "unknown";
+    let detectedProvider: string | null = null;
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      activeTabUrl = tabs[0]?.url ?? "unavailable";
+      detectedProvider = detectSupportedProvider(tabs[0]?.url);
+    } catch (err) {
+      logActivity("ERR", `tabs.query failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    let contentPing: Record<string, unknown>;
+    if (!detectedProvider) {
+      contentPing = {
+        ok: false,
+        reason: "Active tab is not Claude, Gemini, or ChatGPT",
+      };
+    } else {
+      try {
+        contentPing = await sendToActiveTab<Record<string, unknown>>({ type: "lps:ping" });
+        logActivity(
+          "INFO",
+          `Content script ping OK on ${detectedProvider} (composerFound=${String(contentPing.composerFound)})`
+        );
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        contentPing = { ok: false, error: reason };
+        logActivity("ERR", `Content script ping failed: ${reason}`);
+      }
+    }
+
+    const report = {
+      timestamp: new Date().toISOString(),
+      host: lastHealthReport ?? { status: "offline" },
+      active_tab: {
+        url: activeTabUrl,
+        provider: detectedProvider,
+      },
+      content_script_ping: contentPing,
+    };
+    out.textContent = JSON.stringify(report, null, 2);
+    showToast(
+      contentPing.ok ? "Self-test passed (Host + Content Script OK)" : "Self-test complete — see Diagnostics",
+      !contentPing.ok
+    );
+  };
+
+  document.getElementById("run-diagnostics-btn")?.addEventListener("click", () => {
+    void runDiagnosticsSelfTest();
+  });
+
+  document.getElementById("copy-diagnostics-btn")?.addEventListener("click", () => {
+    const diagText = byId<HTMLPreElement>("diagnostics-output").textContent ?? "";
+    const logText = activityLog.join("\n");
+    const fullReport = `${diagText}\n\n--- Activity Log ---\n${logText}`;
+    void navigator.clipboard
+      ?.writeText(fullReport)
+      .then(() => showToast("Copied diagnostics report to clipboard"));
   });
 
   byId<HTMLButtonElement>("check-health-btn").addEventListener("click", () => {

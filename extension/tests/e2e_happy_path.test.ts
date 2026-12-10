@@ -64,6 +64,16 @@ function createE2EHarness(options: E2EHarnessOptions = {}) {
     if (msg.type === "lps:read_composer") {
       return { ok: true, text: contentController.readComposerText() };
     }
+    if (msg.type === "lps:ping") {
+      return {
+        ok: true,
+        provider: "claude",
+        hostname: "claude.ai",
+        composerFound: contentController.hasComposer(),
+        assistantMessageCount: contentController.getAssistantMessageCount(),
+        version: "5.0.0",
+      };
+    }
     if (msg.type === "lps:capture_thread") {
       return { ok: true, ...contentController.captureConversationTurns() };
     }
@@ -412,5 +422,22 @@ describe("End-to-End Happy Path & Connection Recovery", () => {
     expect(document.getElementById("progress-label")!.textContent).toContain(
       "Open Claude, Gemini, or ChatGPT"
     );
+  });
+
+  it("runs the live Diagnostics Self-Test (Host Health + Content Script Ping + Activity Log)", async () => {
+    createE2EHarness({ activeTabUrl: "https://claude.ai/chat/123" });
+    const { wireUi } = await import("../src/sidepanel/main.js");
+    wireUi();
+
+    document.getElementById("run-diagnostics-btn")!.click();
+
+    await vi.waitFor(() => {
+      const diag = document.getElementById("diagnostics-output")!.textContent ?? "";
+      expect(diag).toContain("content_script_ping");
+      expect(diag).toContain('"composerFound": true');
+    });
+
+    const logText = document.getElementById("activity-log-output")!.textContent ?? "";
+    expect(logText).toContain("Content script ping OK on Claude");
   });
 });

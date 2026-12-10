@@ -488,3 +488,19 @@ h2 {
   border-color: var(--danger);
   color: var(--danger);
 }
+
+.diag-subheading {
+  margin: 10px 0 4px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.diag-log {
+  max-height: 150px;
+  overflow-y: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 0;
+}

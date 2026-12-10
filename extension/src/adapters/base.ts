@@ -18,6 +18,8 @@ export interface SiteAdapter {
   readAssistantMessages(doc: Document): ObservedAssistantMessage[];
   /** Read masked user + assistant turns for Port & Restore checkpointing. */
   readConversationTurns(doc: Document): ThreadTurn[];
+  /** Return true when the host page's chat composer input is currently mounted in the DOM. */
+  hasComposer(doc: Document): boolean;
   /** Read current text in the chat composer for explicit `Sanitize Chat Box`. */
   readComposerText(doc: Document): string;
   /**
@@ -43,8 +45,28 @@ export function writeIntoComposerElement(
   }
   if (el.isContentEditable || el.getAttribute("contenteditable") === "true") {
     el.focus();
-    el.textContent = maskedText;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
+    const lines = maskedText.split("\n");
+    if (lines.length > 1) {
+      el.innerHTML = "";
+      for (const line of lines) {
+        const p = el.ownerDocument.createElement("p");
+        p.textContent = line.length > 0 ? line : "\u200B";
+        el.appendChild(p);
+      }
+    } else {
+      el.textContent = maskedText;
+    }
+    const inputEv =
+      typeof InputEvent !== "undefined"
+        ? new InputEvent("input", {
+            bubbles: true,
+            cancelable: true,
+            inputType: "insertText",
+            data: maskedText,
+          })
+        : new Event("input", { bubbles: true });
+    el.dispatchEvent(inputEv);
+    el.dispatchEvent(new Event("change", { bubbles: true }));
     return true;
   }
   return false;
@@ -55,5 +77,11 @@ export function readFromComposerElement(el: HTMLElement | null): string {
   if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
     return el.value;
   }
-  return el.textContent ?? "";
+  const paragraphs = el.querySelectorAll("p");
+  if (paragraphs.length > 1) {
+    return Array.from(paragraphs)
+      .map((p) => (p.textContent ?? "").replace(/\u200B/g, ""))
+      .join("\n");
+  }
+  return (el.innerText || el.textContent || "").replace(/\u200B/g, "");
 }

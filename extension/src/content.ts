@@ -88,6 +88,14 @@ export class ContentController {
     return this.deps.adapter.insertSafeText(this.deps.doc, maskedText);
   }
 
+  hasComposer(): boolean {
+    return this.deps.adapter.hasComposer(this.deps.doc);
+  }
+
+  getAssistantMessageCount(): number {
+    return this.deps.adapter.readAssistantMessages(this.deps.doc).length;
+  }
+
   readComposerText(): string {
     return this.deps.adapter.readComposerText(this.deps.doc);
   }
@@ -191,6 +199,18 @@ function initContentScript(): void {
       return false;
     }
     const msg = message as Record<string, unknown>;
+
+    if (msg.type === "lps:ping") {
+      sendResponse({
+        ok: true,
+        provider: adapter.provider,
+        hostname: window.location.hostname,
+        composerFound: controller.hasComposer(),
+        assistantMessageCount: controller.getAssistantMessageCount(),
+        version: "5.0.0",
+      });
+      return false;
+    }
 
     if (msg.type === "lps:insert_safe_text" && typeof msg.text === "string") {
       const ok = controller.insertSafeText(msg.text);
