@@ -42,10 +42,18 @@ def export_gliner_int8(model_id: str, output_dir: Path, opset: int) -> Path:
         weight_type=QuantType.QInt8,
     )
 
+    tokenizer_json = output_dir / "tokenizer.json"
+    if not tokenizer_json.exists() and hasattr(model, "data_processor"):
+        tok = getattr(model.data_processor, "transformer_tokenizer", None)
+        if tok is not None and hasattr(tok, "save_pretrained"):
+            tok.save_pretrained(str(output_dir))
+
     if fp32_path.exists():
         fp32_path.unlink()
 
     print(f"Done! Local INT8 GLiNER model ready at: {int8_path}")
+    if tokenizer_json.exists():
+        print(f"Tokenizer ready at: {tokenizer_json}")
     return int8_path
 
 
