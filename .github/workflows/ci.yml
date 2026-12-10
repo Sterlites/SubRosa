@@ -53,8 +53,8 @@ jobs:
       - name: TypeScript strict typecheck
         run: npm run typecheck
 
-      - name: Run Vitest + jsdom test suite
-        run: npm test
-
-      - name: Build production Manifest V3 bundle
+      - name: Build production Manifest V3 bundle (ESM + classic IIFE content script)
         run: npm run build
+
+      - name: Run Vitest + jsdom + built-bundle test suite
+        run: npm test
