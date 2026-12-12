@@ -16,11 +16,11 @@
 
 ## Repository Layout
 
-- `core/` — Rust 2024 Native Messaging host (`ipc/`, `crypto/`, `vault/`, `pii/`, `pdf/`, `host.rs`, `tests/`)
-- `extension/` — Manifest V3 Vite + strict TypeScript extension (`background.ts`, `content.ts`, `adapters/`, `sidepanel/`, `tests/`)
-- `scripts/setup.ps1` — Windows 11 setup (strict NTFS ACLs on `data/`, deterministic RSA-2048 Extension ID, `manifest.json` rendering, `HKCU` Native Messaging registration for Chrome, Edge, and Brave)
-- `scripts/export_models.py` — Standalone INT8 ONNX exporter for `urchade/gliner_multi_pii-v1`
-- `.github/workflows/ci.yml` — Windows CI (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`, plus extension `typecheck`, `vitest`, and `vite build`)
+- `core/` â€” Rust 2024 Native Messaging host (`ipc/`, `crypto/`, `vault/`, `pii/`, `pdf/`, `host.rs`, `tests/`)
+- `extension/` â€” Manifest V3 Vite + strict TypeScript extension (`background.ts`, `content.ts`, `adapters/`, `sidepanel/`, `tests/`)
+- `scripts/setup.ps1` â€” Windows 11 setup (strict NTFS ACLs on `data/`, deterministic RSA-2048 Extension ID, `manifest.json` rendering, `HKCU` Native Messaging registration for Chrome, Edge, and Brave)
+- `scripts/export_models.py` â€” Standalone INT8 ONNX exporter for `urchade/gliner_multi_pii-v1`
+- `.github/workflows/ci.yml` â€” Windows CI (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`, plus extension `typecheck`, `vitest`, and `vite build`)
 
 ## Windows 11 Quickstart
 
@@ -56,3 +56,12 @@ cd extension
 npm run typecheck
 npm test
 ```
+
+## Credits & Author
+
+- **Project Attribution:** Credited to **[Sterlites.com](https://sterlites.com)**
+- **Repository Owner:** **[Rohit Dwivedi (RDx) (@Sterlites)](https://github.com/Sterlites)**
+
+## License
+
+Licensed under the MIT License — see [LICENSE](LICENSE) for details.
