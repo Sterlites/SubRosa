@@ -9,7 +9,8 @@
 
 [CmdletBinding()]
 param(
-    [string]$HostBinaryPath = ""
+    [string]$HostBinaryPath = "",
+    [switch]$SkipModels
 )
 
 Set-StrictMode -Version Latest
@@ -218,10 +219,13 @@ foreach ($regPath in $RegistryTargets) {
 
 Write-Host ""
 $DownloadModelsScript = Join-Path $PSScriptRoot "download_models.ps1"
-if (Test-Path $DownloadModelsScript) {
+if (-not $SkipModels -and (Test-Path $DownloadModelsScript)) {
     Write-Host ""
     Write-Host "[5/5] Provisioning CPU PaddleOCR v4 ONNX models & native DLLs..."
     & $DownloadModelsScript
+} elseif ($SkipModels) {
+    Write-Host ""
+    Write-Host "[5/5] Skipping model download (-SkipModels specified)."
 }
 
 Write-Host "Setup complete!"
