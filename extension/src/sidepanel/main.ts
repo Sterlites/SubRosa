@@ -272,6 +272,8 @@ function isMissingReceiverError(err: unknown): boolean {
   );
 }
 
+const inFlightInjections = new Map<number, Promise<void>>();
+
 export async function sendToTab<T = unknown>(
   tabId: number,
   tabUrl: string | undefined,
@@ -287,24 +289,35 @@ export async function sendToTab<T = unknown>(
     return (await chrome.tabs.sendMessage(tabId, message)) as T;
   } catch (err) {
     if (isMissingReceiverError(err) && chrome.scripting?.executeScript) {
-      logEvent(
-        "WARN",
-        "content_auto_inject",
-        `Content script missing on tab ${tabId}; injecting dist/content.js`,
-        { messageType: message.type },
-        tabId
-      );
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        files: ["dist/content.js"],
-      });
-      logEvent(
-        "INFO",
-        "content_inject_ok",
-        `Injected dist/content.js into tab ${tabId}; retrying ${String(message.type ?? "")}`,
-        { messageType: message.type },
-        tabId
-      );
+      let injection = inFlightInjections.get(tabId);
+      if (!injection) {
+        logEvent(
+          "WARN",
+          "content_auto_inject",
+          `Content script missing on tab ${tabId}; injecting dist/content.js`,
+          { messageType: message.type },
+          tabId
+        );
+        injection = chrome.scripting
+          .executeScript({
+            target: { tabId },
+            files: ["dist/content.js"],
+          })
+          .then(() => {
+            logEvent(
+              "INFO",
+              "content_inject_ok",
+              `Injected dist/content.js into tab ${tabId}; retrying ${String(message.type ?? "")}`,
+              { messageType: message.type },
+              tabId
+            );
+          })
+          .finally(() => {
+            inFlightInjections.delete(tabId);
+          });
+        inFlightInjections.set(tabId, injection);
+      }
+      await injection;
       return (await chrome.tabs.sendMessage(tabId, message)) as T;
     }
     if (isMissingReceiverError(err)) {
@@ -715,15 +728,25 @@ export async function processFileBatch(
             },
           });
 
-      if (resp.data?.type === "anonymized") {
-        results.push({ filename: file.filename, result: resp.data.value });
+      if (resp.data?.type !== "anonymized") {
+        throw new Error(
+          `Unexpected response from native host while sanitizing ${file.filename}`
+        );
       }
+      results.push({ filename: file.filename, result: resp.data.value });
     }
 
     activeBatchContext = null;
-    if (results.length > 0) {
-      applyAnonymizeResult(combineFileAnonymizeResults(results), targetTabId);
+    if (results.length === 0) {
+      throw new Error("No files produced sanitized output.");
     }
+    const combined = combineFileAnonymizeResults(results);
+    if (combined.masked_text.trim().length === 0) {
+      throw new Error(
+        "No extractable text was found in the selected file(s). For scanned PDFs, ensure local OCR models are provisioned."
+      );
+    }
+    applyAnonymizeResult(combined, targetTabId);
     await refreshVault();
 
     const summary =

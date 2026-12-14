@@ -1,0 +1,107 @@
+name: Release Windows Bundle
+
+on:
+  push:
+    branches:
+      - "main"
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional; defaults to v<extension/package.json version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-release:
+    name: Build Prebuilt Windows 11 Bundle (Zero-Compiler Install)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Build Rust Native Messaging host (release)
+        run: cargo build --release
+
+      - name: Build Manifest V3 extension
+        working-directory: extension
+        run: |
+          npm ci
+          npm run build
+
+      - name: Provision CPU PaddleOCR v4 models and native DLLs
+        shell: pwsh
+        run: .\scripts\download_models.ps1
+
+      - name: Assemble standalone Windows 11 bundle
+        shell: pwsh
+        run: |
+          $Pkg = Get-Content -Raw "extension\package.json" | ConvertFrom-Json
+          $DefaultTag = "v$($Pkg.version)"
+          if ("${{ inputs.tag }}" -ne "") {
+            $Tag = "${{ inputs.tag }}"
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            $Tag = "${{ github.ref_name }}"
+          } else {
+            $Tag = $DefaultTag
+          }
+
+          $StageDir = "release-stage\SubRosa-$Tag"
+          New-Item -ItemType Directory -Force -Path "$StageDir\extension\dist", "$StageDir\models", "$StageDir\scripts" | Out-Null
+
+          Copy-Item "target\release\legal-privacy-shield-host.exe" "$StageDir\"
+          Copy-Item "models\*" "$StageDir\models\" -Recurse -Force
+          Copy-Item "extension\manifest.template.json" "$StageDir\extension\"
+          Copy-Item "extension\dist\*" "$StageDir\extension\dist\" -Recurse -Force
+          Copy-Item "scripts\setup.ps1" "$StageDir\scripts\"
+          Copy-Item "README.md", "LICENSE" "$StageDir\"
+
+          # One-click installer wrapper pointing setup.ps1 directly to the prebuilt .exe
+          @'
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $Root = $PSScriptRoot
+          $HostExe = Join-Path $Root "legal-privacy-shield-host.exe"
+          & (Join-Path $Root "scripts\setup.ps1") -HostBinaryPath $HostExe -SkipModels
+          Write-Host ""
+          Write-Host "Ready! Load unpacked extension in Chrome/Edge/Brave from: $(Join-Path $Root 'extension')" -ForegroundColor Green
+          '@ | Set-Content -Encoding UTF8 "$StageDir\install.ps1"
+
+          $ZipName = "SubRosa-win64-$Tag.zip"
+          Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipName -Force
+          $Hash = (Get-FileHash -Algorithm SHA256 $ZipName).Hash.ToLower()
+          "$Hash  $ZipName" | Set-Content -Encoding ASCII "$ZipName.sha256"
+          echo "RELEASE_TAG=$Tag" >> $env:GITHUB_ENV
+          echo "ZIP_NAME=$ZipName" >> $env:GITHUB_ENV
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            ${{ env.ZIP_NAME }}
+            ${{ env.ZIP_NAME }}.sha256
