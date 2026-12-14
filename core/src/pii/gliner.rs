@@ -29,6 +29,9 @@ pub const GLINER_CONFIDENCE_THRESHOLD: f32 = 0.50;
 /// Maximum input words per GLiNER ONNX forward pass to stay well within DeBERTa-v3's 512-token limit.
 const GLINER_MAX_WORDS: usize = 256;
 
+/// Hard DeBERTa-v3 subword sequence limit (including `[CLS]`, label prompt, and trailing `[SEP]`).
+pub const GLINER_MAX_SEQ_LEN: usize = 512;
+
 /// Abstraction over NER backends so production ONNX GLiNER and deterministic test mocks
 /// share the exact same pipeline contract.
 pub trait NerEngine: Send + Sync {
@@ -237,6 +240,10 @@ impl NerEngine for OnnxGlinerEngine {
             GLINER_MAX_SPAN_WIDTH,
         )?;
 
+        if encoded.num_words == 0 {
+            return Ok(spans);
+        }
+
         let num_spans = encoded.num_words * encoded.max_width;
         let input_ids = Tensor::from_array(([1usize, encoded.seq_len], encoded.input_ids))
             .map_err(|e| CoreError::Pii(format!("GLiNER input_ids tensor error: {e}")))?;
@@ -280,7 +287,7 @@ impl NerEngine for OnnxGlinerEngine {
         let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
         let onnx_spans = decode_gliner_logits(
             text,
-            capped_words,
+            &capped_words[..encoded.num_words],
             labels,
             logits,
             &dims,
@@ -350,19 +357,32 @@ pub fn encode_gliner_inputs(
     input_ids.push(prompt_sep_id);
     words_mask.push(0);
 
+    // Reserve 1 slot for trailing [SEP] so total subword length never exceeds GLINER_MAX_SEQ_LEN.
+    let max_body_len = GLINER_MAX_SEQ_LEN.saturating_sub(1);
+    if input_ids.len() > max_body_len {
+        input_ids.truncate(max_body_len);
+        words_mask.truncate(max_body_len);
+    }
+
     // Body words: mark first subword of each word with 1-based word index; continuations with 0.
+    let mut num_words = 0usize;
     for (idx, word) in words.iter().enumerate() {
         let enc = tokenizer
             .encode(word.text, false)
             .map_err(|e| CoreError::Pii(format!("GLiNER word tokenization failed: {e}")))?;
         let ids = enc.get_ids();
         if ids.is_empty() {
+            num_words = idx + 1;
             continue;
+        }
+        if input_ids.len() + ids.len() > max_body_len {
+            break;
         }
         for (sub_idx, &id) in ids.iter().enumerate() {
             input_ids.push(i64::from(id));
             words_mask.push(if sub_idx == 0 { (idx + 1) as i64 } else { 0 });
         }
+        num_words = idx + 1;
     }
 
     input_ids.push(sep_id);
@@ -370,7 +390,6 @@ pub fn encode_gliner_inputs(
 
     let seq_len = input_ids.len();
     let attention_mask = vec![1i64; seq_len];
-    let num_words = words.len();
     let (span_idx, span_mask) = build_gliner_span_tensors(num_words, max_width);
 
     Ok(GlinerEncodedInputs {
@@ -667,5 +686,65 @@ mod tests {
         assert_eq!(spans[1].entity_type, "ORG");
         assert_eq!(spans[1].text, "LexCorp");
         assert_eq!(&text[spans[1].start..spans[1].end], "LexCorp");
+    }
+
+    #[test]
+    fn gliner_encode_enforces_512_subword_token_cap() {
+        use tokenizers::models::bpe::{BPE, Vocab};
+
+        // Character-level vocab so each 6-char word expands to 6 subwords.
+        let mut vocab = Vocab::new();
+        vocab.insert("[UNK]".to_string(), 0);
+        for (i, ch) in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+            .chars()
+            .enumerate()
+        {
+            vocab.insert(ch.to_string(), (i + 1) as u32);
+        }
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .unk_token("[UNK]".to_string())
+            .build()
+            .expect("build BPE");
+        let tokenizer = Tokenizer::new(bpe);
+
+        // 200 words * 6 chars = 1200 subwords >> 512.
+        let dense_text = std::iter::repeat_n("Clause", 200)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let words = split_words_with_offsets(&dense_text);
+        assert_eq!(words.len(), 200);
+
+        let encoded = encode_gliner_inputs(
+            &tokenizer,
+            &words,
+            &["PERSON", "ORG"],
+            1,
+            2,
+            128002,
+            128003,
+            GLINER_MAX_SPAN_WIDTH,
+        )
+        .expect("encode_gliner_inputs");
+
+        assert!(
+            encoded.seq_len <= GLINER_MAX_SEQ_LEN,
+            "seq_len {} exceeded {}",
+            encoded.seq_len,
+            GLINER_MAX_SEQ_LEN
+        );
+        assert!(encoded.num_words > 0 && encoded.num_words < words.len());
+        assert_eq!(encoded.text_lengths, vec![encoded.num_words as i64]);
+        assert_eq!(
+            encoded.span_mask.len(),
+            encoded.num_words * GLINER_MAX_SPAN_WIDTH
+        );
+        assert_eq!(
+            encoded.span_idx.len(),
+            encoded.num_words * GLINER_MAX_SPAN_WIDTH * 2
+        );
+        assert_eq!(encoded.input_ids.last().copied(), Some(2));
+        let max_word_idx = encoded.words_mask.iter().copied().max().unwrap_or(0);
+        assert_eq!(max_word_idx, encoded.num_words as i64);
     }
 }

@@ -104,6 +104,16 @@ export class ContentController {
   }
 
   /**
+   * Re-emit all currently visible masked assistant messages so a newly opened or
+   * switched sidePanel populates the Live Mirror immediately without waiting for
+   * a new DOM mutation.
+   */
+  replayAssistantMessages(): AssistantDeltaEvent[] {
+    this.lastSeenText.clear();
+    return this.scanAssistantMessages();
+  }
+
+  /**
    * Explicit-action insertion of strictly MASKED safe text into the chat composer.
    * Never clicks send or submits the form.
    */
@@ -275,8 +285,9 @@ function initContentScript(): void {
     },
   });
   globalFlag.__lpsContentInitialized = true;
-  controller.start();
 
+  // Register message listener before starting DOM observation so immediate lps:ping
+  // calls after programmatic injection never race with controller.start().
   chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
     if (!message || typeof message !== "object" || !("type" in message)) {
       return false;
@@ -286,13 +297,13 @@ function initContentScript(): void {
     try {
       if (msg.type === "lps:ping") {
         const composerFound = controller.hasComposer();
-        const assistantMessageCount = controller.getAssistantMessageCount();
+        const replayed = controller.replayAssistantMessages();
         sendResponse({
           ok: true,
           provider: adapter.provider,
           hostname: window.location.hostname,
           composerFound,
-          assistantMessageCount,
+          assistantMessageCount: replayed.length,
           version: getExtensionVersion(),
         });
         return false;
@@ -340,6 +351,8 @@ function initContentScript(): void {
 
     return false;
   });
+
+  controller.start();
 }
 
 initContentScript();

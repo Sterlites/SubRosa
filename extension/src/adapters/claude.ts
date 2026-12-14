@@ -6,6 +6,16 @@ import {
   type SiteAdapter,
 } from "./base.js";
 
+/**
+ * Keep only the innermost matched nodes when a selector matches both an outer
+ * streaming wrapper (e.g. `[data-is-streaming]`) and an inner message element
+ * (e.g. `.font-claude-message` / `.font-claude-response`).
+ */
+function deduplicateNestedNodes(nodes: NodeListOf<HTMLElement>): HTMLElement[] {
+  const list = Array.from(nodes);
+  return list.filter((node) => !list.some((other) => other !== node && node.contains(other)));
+}
+
 export class ClaudeAdapter implements SiteAdapter {
   readonly provider = "claude" as const;
 
@@ -14,14 +24,18 @@ export class ClaudeAdapter implements SiteAdapter {
   }
 
   readAssistantMessages(doc: Document): ObservedAssistantMessage[] {
-    const nodes = doc.querySelectorAll<HTMLElement>(
-      "[data-is-streaming], .font-claude-message, [data-testid='assistant-message']"
+    const rawNodes = doc.querySelectorAll<HTMLElement>(
+      "[data-is-streaming], .font-claude-message, .font-claude-response, [data-testid='assistant-message']"
     );
+    const nodes = deduplicateNestedNodes(rawNodes);
     const results: ObservedAssistantMessage[] = [];
     nodes.forEach((node, idx) => {
       const text = (node.textContent ?? "").trim();
       if (text.length > 0) {
-        const id = node.getAttribute("data-message-id") ?? `claude-msg-${idx}`;
+        const id =
+          node.getAttribute("data-message-id") ??
+          node.closest("[data-message-id]")?.getAttribute("data-message-id") ??
+          `claude-msg-${idx}`;
         results.push({ messageId: id, maskedText: text });
       }
     });
@@ -29,16 +43,18 @@ export class ClaudeAdapter implements SiteAdapter {
   }
 
   readConversationTurns(doc: Document): ThreadTurn[] {
-    const nodes = doc.querySelectorAll<HTMLElement>(
-      "[data-testid='user-message'], [data-testid='assistant-message'], .font-user-message, .font-claude-message"
+    const rawNodes = doc.querySelectorAll<HTMLElement>(
+      "[data-testid='user-message'], [data-testid='assistant-message'], .font-user-message, .font-claude-message, .font-claude-response"
     );
+    const nodes = deduplicateNestedNodes(rawNodes);
     const turns: ThreadTurn[] = [];
     nodes.forEach((node) => {
       const content = (node.textContent ?? "").trim();
       if (!content) return;
       const isUser =
         node.getAttribute("data-testid") === "user-message" ||
-        node.classList.contains("font-user-message");
+        node.classList.contains("font-user-message") ||
+        node.closest("[data-testid='user-message'], .font-user-message") !== null;
       turns.push({ role: isUser ? "user" : "assistant", content });
     });
     return turns;
