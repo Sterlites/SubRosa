@@ -30,7 +30,8 @@ export interface SiteAdapter {
 }
 
 /**
- * Helper to write text into a `textarea` or `contenteditable` composer without triggering submission.
+ * Helper to cleanly replace text inside a `textarea` or `contenteditable` composer
+ * (ProseMirror / Quill) without triggering submission or duplicating prior content.
  */
 export function writeIntoComposerElement(
   el: HTMLElement | null,
@@ -46,34 +47,27 @@ export function writeIntoComposerElement(
   }
   if (el.isContentEditable || el.getAttribute("contenteditable") === "true") {
     el.focus();
-    if (typeof InputEvent !== "undefined") {
-      el.dispatchEvent(
-        new InputEvent("beforeinput", {
-          bubbles: true,
-          cancelable: true,
-          inputType: "insertText",
-          data: maskedText,
-        })
-      );
-    }
+    // Replace existing children cleanly in one pass (do not emit beforeinput with data,
+    // which causes ProseMirror to insert a duplicate copy before DOM replacement).
+    el.innerHTML = "";
     const lines = maskedText.split("\n");
     if (lines.length > 1) {
-      el.innerHTML = "";
       for (const line of lines) {
         const p = el.ownerDocument.createElement("p");
         p.textContent = line.length > 0 ? line : "\u200B";
         el.appendChild(p);
       }
     } else {
-      el.textContent = maskedText;
+      const p = el.ownerDocument.createElement("p");
+      p.textContent = maskedText;
+      el.appendChild(p);
     }
     const inputEv =
       typeof InputEvent !== "undefined"
         ? new InputEvent("input", {
             bubbles: true,
-            cancelable: true,
-            inputType: "insertText",
-            data: maskedText,
+            cancelable: false,
+            inputType: "insertReplacementText",
           })
         : new Event("input", { bubbles: true });
     el.dispatchEvent(inputEv);
@@ -89,7 +83,7 @@ export function readFromComposerElement(el: HTMLElement | null): string {
     return el.value;
   }
   const paragraphs = el.querySelectorAll("p");
-  if (paragraphs.length > 1) {
+  if (paragraphs.length > 0) {
     return Array.from(paragraphs)
       .map((p) => (p.textContent ?? "").replace(/\u200B/g, ""))
       .join("\n");

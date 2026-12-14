@@ -152,9 +152,9 @@ export function getStructuredLogger(): StructuredLogger {
 
 function getExtensionVersion(): string {
   try {
-    return chrome.runtime.getManifest?.()?.version ?? "5.2.0";
+    return chrome.runtime.getManifest?.()?.version ?? "5.3.0";
   } catch {
-    return "5.2.0";
+    return "5.3.0";
   }
 }
 
@@ -243,6 +243,20 @@ async function sendNative(payload: RequestPayload): Promise<ResponseEnvelope> {
     throw new Error(err);
   }
   return reply.response;
+}
+
+export function composeFinalSendText(userPrompt: string, maskedText: string): string {
+  const prompt = userPrompt.trim();
+  const body = maskedText.trim();
+  if (!prompt) return maskedText;
+  if (!body) return prompt;
+  const noticeEnd = body.indexOf("]\n\n");
+  if (body.startsWith("[Privacy Notice:") && noticeEnd !== -1) {
+    const header = body.slice(0, noticeEnd + 1);
+    const rest = body.slice(noticeEnd + 3);
+    return `${header}\n\nInstruction: ${prompt}\n\n${rest}`;
+  }
+  return `Instruction: ${prompt}\n\n${body}`;
 }
 
 export function detectSupportedProvider(url: string | undefined): string | null {
@@ -384,6 +398,10 @@ function syncDomFromContext(ctx: TabContextState): void {
   const rawInputEl = document.getElementById("raw-input") as HTMLTextAreaElement | null;
   if (rawInputEl && rawInputEl.value !== ctx.rawInput) {
     rawInputEl.value = ctx.rawInput;
+  }
+  const promptEl = document.getElementById("user-prompt-input") as HTMLInputElement | null;
+  if (promptEl && promptEl.value !== ctx.userPrompt) {
+    promptEl.value = ctx.userPrompt;
   }
 
   const datesBadge = document.getElementById("preserved-dates-badge");
@@ -949,9 +967,12 @@ export function wireUi(): void {
     });
   });
 
-  // Persist raw input per active tab as the user types.
+  // Persist raw input & optional AI instruction per active tab as the user types.
   byId<HTMLTextAreaElement>("raw-input").addEventListener("input", (e) => {
     getCurrentContext().rawInput = (e.target as HTMLTextAreaElement).value;
+  });
+  document.getElementById("user-prompt-input")?.addEventListener("input", (e) => {
+    getCurrentContext().userPrompt = (e.target as HTMLInputElement).value;
   });
 
   // Review mode toggle (per tab)
@@ -1057,13 +1078,14 @@ export function wireUi(): void {
       .catch((err) => failProgress(err instanceof Error ? err.message : String(err)));
   });
 
-  // Explicit Insert Safe Text
+  // Explicit Insert Safe Text (combines optional user instruction + masked document)
   byId<HTMLButtonElement>("insert-safe-btn").addEventListener("click", () => {
     const ctx = getCurrentContext();
     if (!ctx.maskedText) return;
+    const finalText = composeFinalSendText(ctx.userPrompt, ctx.maskedText);
     void sendToActiveTab<{ ok?: boolean; error?: string }>({
       type: "lps:insert_safe_text",
-      text: ctx.maskedText,
+      text: finalText,
     })
       .then((res) => {
         if (res && res.ok === false) {
@@ -1084,10 +1106,13 @@ export function wireUi(): void {
   clearBtn?.addEventListener("click", () => {
     const ctx = getCurrentContext();
     ctx.rawInput = "";
+    ctx.userPrompt = "";
     ctx.maskedText = "";
     ctx.entities = [];
     ctx.preservedDatesCount = 0;
     byId<HTMLTextAreaElement>("raw-input").value = "";
+    const promptEl = document.getElementById("user-prompt-input") as HTMLInputElement | null;
+    if (promptEl) promptEl.value = "";
     byId<HTMLSpanElement>("preserved-dates-badge").textContent = "0 dates preserved";
     byId<HTMLDivElement>("progress-box").classList.add("hidden");
     renderMaskedReview();
@@ -1097,9 +1122,10 @@ export function wireUi(): void {
   byId<HTMLButtonElement>("safe-copy-masked-btn").addEventListener("click", () => {
     const ctx = getCurrentContext();
     if (!ctx.maskedText) return;
+    const finalText = composeFinalSendText(ctx.userPrompt, ctx.maskedText);
     void sendNative({
       action: "safe_copy",
-      params: { text: ctx.maskedText, deanonymize: false },
+      params: { text: finalText, deanonymize: false },
     })
       .then(() => showToast("Copied via cloud-safe clipboard"))
       .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));

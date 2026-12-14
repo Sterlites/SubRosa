@@ -217,6 +217,13 @@ foreach ($regPath in $RegistryTargets) {
 }
 
 Write-Host ""
+$DownloadModelsScript = Join-Path $PSScriptRoot "download_models.ps1"
+if (Test-Path $DownloadModelsScript) {
+    Write-Host ""
+    Write-Host "[5/5] Provisioning CPU PaddleOCR v4 ONNX models & native DLLs..."
+    & $DownloadModelsScript
+}
+
 Write-Host "Setup complete!"
 Write-Host "  1. Build Rust host:      cargo build --release"
 Write-Host "  2. Build Extension:      cd extension; npm ci; npm run build"
