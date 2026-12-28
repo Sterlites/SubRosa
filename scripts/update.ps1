@@ -163,6 +163,71 @@ function Sync-HostManifestBinaryPath {
     }
 }
 
+function Invoke-ResilientDownload {
+    param(
+        [Parameter(Mandatory)][string]$Url,
+        [Parameter(Mandatory)][string]$OutFile,
+        [string]$ExpectedSha256 = "",
+        [int]$MaxAttempts = 5,
+        [int]$TimeoutSec = 300,
+        [string]$Label = ""
+    )
+
+    $display = if ([string]::IsNullOrWhiteSpace($Label)) { [System.IO.Path]::GetFileName($OutFile) } else { $Label }
+    $curlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+    $headers = @{ "User-Agent" = "SubRosa-Updater/1.0" }
+    $lastErr = $null
+
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            if ($null -ne $curlCmd) {
+                $curlArgs = @(
+                    "-fSL",
+                    "--connect-timeout", "20",
+                    "--max-time", "$TimeoutSec",
+                    "--speed-time", "30",
+                    "--speed-limit", "1024",
+                    "-A", "SubRosa-Updater/1.0",
+                    "-o", $OutFile
+                )
+                if (Test-Path $OutFile) {
+                    $curlArgs += @("-C", "-")
+                }
+                $curlArgs += $Url
+                & $curlCmd.Source @curlArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "curl.exe failed with exit code $LASTEXITCODE"
+                }
+            } else {
+                $ProgressPreference = "SilentlyContinue"
+                Invoke-WebRequest -Uri $Url -OutFile $OutFile -Headers $headers -UseBasicParsing -TimeoutSec $TimeoutSec
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+                if (-not (Test-Sha256Match -FilePath $OutFile -ExpectedSha256 $ExpectedSha256)) {
+                    Remove-Item -Force $OutFile -ErrorAction SilentlyContinue
+                    throw "SHA-256 mismatch for $display (expected $ExpectedSha256)"
+                }
+            }
+            return
+        } catch {
+            $lastErr = $_
+            # If the server rejected a range resume (416/curl 22/33) or checksum failed, start fresh next attempt.
+            if ($_.Exception.Message -match "416|SHA-256 mismatch|exit code (22|33)\b") {
+                Remove-Item -Force $OutFile -ErrorAction SilentlyContinue
+            }
+            if ($attempt -lt $MaxAttempts) {
+                $delaySec = [Math]::Min(15, 2 * $attempt)
+                Write-Host "    [WARN] Download attempt $attempt/$MaxAttempts failed for $display ($($_.Exception.Message)); retrying in ${delaySec}s..." -ForegroundColor Yellow
+                Start-Sleep -Seconds $delaySec
+            }
+        }
+    }
+
+    Remove-Item -Force $OutFile -ErrorAction SilentlyContinue
+    throw "Failed to download $display after $MaxAttempts attempts: $($lastErr.Exception.Message)"
+}
+
 function Install-PrebuiltHostBinary {
     param([switch]$Force)
 
@@ -176,7 +241,16 @@ function Install-PrebuiltHostBinary {
 
     try {
         Write-Host "    Fetching latest GitHub Release metadata..." -ForegroundColor Cyan
-        $release = Invoke-RestMethod -Uri $ReleaseApiUrl -Headers $headers -TimeoutSec 30
+        $release = $null
+        for ($metaAttempt = 1; $metaAttempt -le 4; $metaAttempt++) {
+            try {
+                $release = Invoke-RestMethod -Uri $ReleaseApiUrl -Headers $headers -TimeoutSec 30
+                break
+            } catch {
+                if ($metaAttempt -ge 4) { throw }
+                Start-Sleep -Seconds (2 * $metaAttempt)
+            }
+        }
         $assets = @($release.assets)
         $tag = [string]$release.tag_name
 
@@ -185,7 +259,7 @@ function Install-PrebuiltHostBinary {
         $metaAsset = Get-ReleaseAssetByName -Assets $assets -Name $MetaAssetName
         if ($null -ne $metaAsset) {
             $metaPath = Join-Path $tempDir $MetaAssetName
-            Invoke-WebRequest -Uri $metaAsset.browser_download_url -OutFile $metaPath -Headers $headers -UseBasicParsing -TimeoutSec 30
+            Invoke-ResilientDownload -Url $metaAsset.browser_download_url -OutFile $metaPath -TimeoutSec 30 -Label $MetaAssetName
             $meta = Get-Content -Raw -Encoding UTF8 -Path $metaPath | ConvertFrom-Json
             if ($null -ne $meta.PSObject.Properties["commit"]) {
                 $releaseCommit = [string]$meta.commit
@@ -216,14 +290,10 @@ function Install-PrebuiltHostBinary {
         if ($null -ne $standaloneAsset -and $null -ne $standaloneShaAsset) {
             Write-Host "    Downloading prebuilt $HostAssetName ($tag)..." -ForegroundColor Cyan
             $shaFile = Join-Path $tempDir $HostShaAssetName
-            Invoke-WebRequest -Uri $standaloneShaAsset.browser_download_url -OutFile $shaFile -Headers $headers -UseBasicParsing -TimeoutSec 30
+            Invoke-ResilientDownload -Url $standaloneShaAsset.browser_download_url -OutFile $shaFile -TimeoutSec 30 -Label $HostShaAssetName
             $expectedSha = Get-ExpectedSha256FromFile -ShaFilePath $shaFile
 
-            Invoke-WebRequest -Uri $standaloneAsset.browser_download_url -OutFile $tmpExe -Headers $headers -UseBasicParsing -TimeoutSec 180
-            if (-not (Test-Sha256Match -FilePath $tmpExe -ExpectedSha256 $expectedSha)) {
-                Remove-Item -Force $tmpExe -ErrorAction SilentlyContinue
-                throw "SHA-256 verification failed for $HostAssetName (expected $expectedSha)"
-            }
+            Invoke-ResilientDownload -Url $standaloneAsset.browser_download_url -OutFile $tmpExe -ExpectedSha256 $expectedSha -TimeoutSec 180 -Label $HostAssetName
             Move-Item -Force $tmpExe $TargetHostExe
             Write-Host "  [OK] Installed prebuilt $HostAssetName ($tag, SHA-256 verified)." -ForegroundColor Green
         } else {
@@ -240,18 +310,16 @@ function Install-PrebuiltHostBinary {
                 throw "Could not find a prebuilt Windows host binary or zip asset in release $tag."
             }
 
-            $zipPath = Join-Path $tempDir $zipAsset.name
-            Write-Host "    Downloading release bundle $($zipAsset.name) to extract host binary..." -ForegroundColor Cyan
-            Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -Headers $headers -UseBasicParsing -TimeoutSec 300
-
+            $expectedZipSha = ""
             if ($null -ne $zipShaAsset) {
                 $shaFile = Join-Path $tempDir $zipShaAsset.name
-                Invoke-WebRequest -Uri $zipShaAsset.browser_download_url -OutFile $shaFile -Headers $headers -UseBasicParsing -TimeoutSec 30
+                Invoke-ResilientDownload -Url $zipShaAsset.browser_download_url -OutFile $shaFile -TimeoutSec 30 -Label $zipShaAsset.name
                 $expectedZipSha = Get-ExpectedSha256FromFile -ShaFilePath $shaFile
-                if (-not (Test-Sha256Match -FilePath $zipPath -ExpectedSha256 $expectedZipSha)) {
-                    throw "SHA-256 verification failed for $($zipAsset.name) (expected $expectedZipSha)"
-                }
             }
+
+            $zipPath = Join-Path $tempDir $zipAsset.name
+            Write-Host "    Downloading release bundle $($zipAsset.name) to extract host binary..." -ForegroundColor Cyan
+            Invoke-ResilientDownload -Url $zipAsset.browser_download_url -OutFile $zipPath -ExpectedSha256 $expectedZipSha -TimeoutSec 600 -Label $zipAsset.name
 
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)

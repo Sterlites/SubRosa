@@ -62,20 +62,67 @@ function Download-FileAtomic {
     if (Test-Path $tmp) { Remove-Item -Force $tmp }
 
     Write-Host "  [DL] Downloading $Label..." -ForegroundColor Cyan
-    $ProgressPreference = "SilentlyContinue"
-    Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing
+    $curlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+    $maxAttempts = 5
+    $lastErr = $null
+    $downloaded = $false
+
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        try {
+            if ($null -ne $curlCmd) {
+                $curlArgs = @(
+                    "-fSL",
+                    "--connect-timeout", "20",
+                    "--max-time", "600",
+                    "--speed-time", "30",
+                    "--speed-limit", "1024",
+                    "-A", "SubRosa-ModelProvisioner/1.0",
+                    "-o", $tmp
+                )
+                if (Test-Path $tmp) {
+                    $curlArgs += @("-C", "-")
+                }
+                $curlArgs += $Url
+                & $curlCmd.Source @curlArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "curl.exe failed with exit code $LASTEXITCODE"
+                }
+            } else {
+                $ProgressPreference = "SilentlyContinue"
+                Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing -TimeoutSec 600
+            }
+
+            $downloadedSize = (Get-Item $tmp).Length
+            if ($downloadedSize -lt $MinBytes) {
+                Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+                throw "Downloaded $Label is unexpectedly small ($downloadedSize bytes < $MinBytes bytes)"
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256) -and -not (Test-FileSha256 -Path $tmp -ExpectedSha256 $ExpectedSha256)) {
+                Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+                throw "SHA-256 verification failed for $Label (expected $ExpectedSha256)"
+            }
+            $downloaded = $true
+            break
+        } catch {
+            $lastErr = $_
+            if ($_.Exception.Message -match "416|SHA-256|unexpectedly small|exit code (22|33)\b") {
+                Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+            }
+            if ($attempt -lt $maxAttempts) {
+                $delaySec = [Math]::Min(15, 2 * $attempt)
+                Write-Host "  [WARN] Attempt $attempt/$maxAttempts failed for $Label ($($_.Exception.Message)); retrying in ${delaySec}s..." -ForegroundColor Yellow
+                Start-Sleep -Seconds $delaySec
+            }
+        }
+    }
+
+    if (-not $downloaded) {
+        Remove-Item -Force $tmp -ErrorAction SilentlyContinue
+        throw "Failed to download $Label after $maxAttempts attempts: $($lastErr.Exception.Message)"
+    }
 
     $downloadedSize = (Get-Item $tmp).Length
-    if ($downloadedSize -lt $MinBytes) {
-        Remove-Item -Force $tmp -ErrorAction SilentlyContinue
-        throw "Downloaded $Label is unexpectedly small ($downloadedSize bytes < $MinBytes bytes)"
-    }
-
-    if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256) -and -not (Test-FileSha256 -Path $tmp -ExpectedSha256 $ExpectedSha256)) {
-        Remove-Item -Force $tmp -ErrorAction SilentlyContinue
-        throw "SHA-256 verification failed for $Label (expected $ExpectedSha256)"
-    }
-
     Move-Item -Force $tmp $Destination
     Write-Host "  [OK] $Label installed ($([math]::Round($downloadedSize / 1MB, 2)) MB)" -ForegroundColor Green
 }
