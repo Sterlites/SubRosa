@@ -178,6 +178,8 @@ export interface SessionSummaryDto {
 export interface HealthPayload {
   status: string;
   version: string;
+  build_commit?: string;
+  build_time?: string;
   protocol_version?: string;
   uptime_secs: number;
   ner_backend: string;

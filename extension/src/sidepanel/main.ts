@@ -1,4 +1,10 @@
 import type { EngineLifecycleState } from "../background.js";
+import {
+  commitsMatch,
+  getBuildCommit,
+  getBuildTime,
+  isRealCommitSha,
+} from "../shared/build-info.js";
 import { base64ToBytes, bytesToBase64 } from "../shared/chunking.js";
 import {
   StructuredLogger,
@@ -11,6 +17,7 @@ import type {
   DroppedFileEvent,
   DroppedFilesEvent,
   HandoffMode,
+  HealthPayload,
   RequestEnvelope,
   RequestPayload,
   ResponseEnvelope,
@@ -166,6 +173,54 @@ function getExtensionVersion(): string {
     return chrome.runtime.getManifest?.()?.version ?? "5.3.0";
   } catch {
     return "5.3.0";
+  }
+}
+
+function updateBuildInfoUi(hostHealth?: HealthPayload): void {
+  const extVersion = getExtensionVersion();
+  const extCommit = getBuildCommit();
+  const extBuilt = getBuildTime();
+
+  const versionBadge = document.getElementById("ext-version-badge");
+  if (versionBadge) {
+    versionBadge.textContent = `LPS v${extVersion}`;
+    const hostLine = hostHealth
+      ? `\nHost: v${hostHealth.version} (${hostHealth.build_commit || "legacy"}${hostHealth.build_time ? ` · ${hostHealth.build_time}` : ""})`
+      : "\nHost: connecting...";
+    versionBadge.title = `Extension: v${extVersion} (${extCommit} · ${extBuilt})${hostLine}`;
+  }
+
+  const bar = document.getElementById("build-info-bar");
+  if (!bar) return;
+
+  if (!hostHealth) {
+    bar.textContent = `Ext v${extVersion} · ${extCommit} (${extBuilt})`;
+    bar.className = "build-info-bar build-neutral";
+    bar.title = `Extension built ${extBuilt} from commit ${extCommit}. Waiting for host version...`;
+    return;
+  }
+
+  const hostCommit = (hostHealth.build_commit ?? "").trim();
+  const hostLabel = hostCommit || "legacy";
+  const versionMismatch = extVersion !== hostHealth.version;
+  const commitMismatch =
+    isRealCommitSha(extCommit) &&
+    isRealCommitSha(hostCommit) &&
+    !commitsMatch(extCommit, hostCommit);
+
+  if (versionMismatch || commitMismatch) {
+    bar.textContent = `⚠ Mismatch: Ext v${extVersion} (${extCommit}) ≠ Host v${hostHealth.version} (${hostLabel})`;
+    bar.className = "build-info-bar build-warn";
+    bar.title =
+      `Extension (${extCommit}, built ${extBuilt}) and Host (${hostLabel}${hostHealth.build_time ? `, built ${hostHealth.build_time}` : ""}) are out of sync. ` +
+      "Run .\\scripts\\update.ps1 or click Reload in chrome://extensions.";
+  } else {
+    const suffix = isRealCommitSha(extCommit) ? ` · ${extCommit}` : extBuilt !== "dev" ? ` · ${extBuilt}` : "";
+    bar.textContent = `✓ Ext v${extVersion}${suffix} · Host v${hostHealth.version} (${hostLabel})`;
+    bar.className = "build-info-bar build-ok";
+    bar.title =
+      `Extension: v${extVersion} (${extCommit} · ${extBuilt})\n` +
+      `Host: v${hostHealth.version} (${hostLabel}${hostHealth.build_time ? ` · ${hostHealth.build_time}` : ""})`;
   }
 }
 
@@ -1084,15 +1139,28 @@ async function refreshHealth(): Promise<boolean> {
         manuallyStopped: false,
         lastError: null,
       });
+      updateBuildInfoUi(h);
       out.textContent = JSON.stringify(
-        { extension_version: getExtensionVersion(), host: h },
+        {
+          extension_version: getExtensionVersion(),
+          extension_build_commit: getBuildCommit(),
+          extension_build_time: getBuildTime(),
+          host: h,
+        },
         null,
         2
       );
-      logEvent("INFO", "host_health_ok", `Host ready v${h.version}`, {
-        ner: h.ner_backend,
-        ocr: h.ocr_backend,
-      });
+      logEvent(
+        "INFO",
+        "host_health_ok",
+        `Host ready v${h.version}${h.build_commit ? ` (${h.build_commit})` : ""}`,
+        {
+          ner: h.ner_backend,
+          ocr: h.ocr_backend,
+          host_commit: h.build_commit || undefined,
+          ext_commit: getBuildCommit(),
+        }
+      );
 
       const nerBadge = document.getElementById("ner-status-badge");
       if (nerBadge) {
@@ -1181,11 +1249,8 @@ export function wireUi(): void {
     toastHideTimer = null;
   }
 
-  // Stamp live manifest version into the header badge so reloads are immediately obvious.
-  const versionBadge = document.getElementById("ext-version-badge");
-  if (versionBadge) {
-    versionBadge.textContent = `LPS v${getExtensionVersion()}`;
-  }
+  // Stamp live manifest version and build commit into header badge & build bar.
+  updateBuildInfoUi();
 
   // Matter / Session switcher (isolates Vault namespaces across different clients/cases)
   const switchSession = async (nextSessionId: string): Promise<void> => {

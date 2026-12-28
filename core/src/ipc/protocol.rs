@@ -223,6 +223,10 @@ pub struct HealthPayload {
     pub status: String,
     pub version: String,
     #[serde(default)]
+    pub build_commit: String,
+    #[serde(default)]
+    pub build_time: String,
+    #[serde(default)]
     pub protocol_version: String,
     pub uptime_secs: u64,
     pub ner_backend: String,
