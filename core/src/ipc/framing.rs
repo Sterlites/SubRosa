@@ -17,8 +17,8 @@ pub const MAX_NATIVE_MESSAGE_BYTES: usize = 1_048_576;
 /// 640 KiB raw -> ~874 KiB Base64 + ~180 B envelope = ~875 KiB, safely < 1 MiB.
 pub const MAX_CHUNK_PAYLOAD_BYTES: usize = 640 * 1024;
 
-/// Maximum reassembled message size allowed (32 MiB) to defend against memory exhaustion.
-pub const MAX_REASSEMBLED_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum reassembled message size allowed (64 MiB) to handle ~48 MiB PDFs after Base64 expansion.
+pub const MAX_REASSEMBLED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum chunk count permitted for a single transfer to defend against huge Vec pre-allocation.
 pub const MAX_CHUNKS_PER_TRANSFER: u32 = 256;

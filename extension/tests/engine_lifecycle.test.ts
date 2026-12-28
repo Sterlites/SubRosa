@@ -128,9 +128,23 @@ describe("Built-in Engine Lifecycle (Auto-Start, Start/Stop/Restart)", () => {
 
     expect(manager.getState().status).toBe("stopped");
 
-    // 1. Start engine
+    // 1. Start engine (remains "starting" until host proves alive with a valid frame)
     manager.start();
     expect(ports).toHaveLength(1);
+    expect(manager.getState()).toMatchObject({
+      status: "starting",
+      connected: true,
+      manuallyStopped: false,
+    });
+
+    ports[0]!.emitMessage({
+      frame_type: "single",
+      payload: {
+        kind: "response",
+        request_id: "r-health",
+        ok: true,
+      },
+    });
     expect(manager.getState()).toMatchObject({
       status: "running",
       connected: true,
@@ -159,7 +173,7 @@ describe("Built-in Engine Lifecycle (Auto-Start, Start/Stop/Restart)", () => {
     manager.restart();
     expect(ports).toHaveLength(2);
     expect(manager.getState()).toMatchObject({
-      status: "running",
+      status: "starting",
       connected: true,
       manuallyStopped: false,
     });

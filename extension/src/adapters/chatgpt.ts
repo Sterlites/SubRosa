@@ -1,5 +1,7 @@
 import type { ThreadTurn } from "../shared/types.js";
 import {
+  deduplicateNestedNodes,
+  extractStructuredText,
   readFromComposerElement,
   writeIntoComposerElement,
   type ObservedAssistantMessage,
@@ -14,9 +16,10 @@ export class ChatGptAdapter implements SiteAdapter {
   }
 
   readAssistantMessages(doc: Document): ObservedAssistantMessage[] {
-    const nodes = doc.querySelectorAll<HTMLElement>(
+    const rawNodes = doc.querySelectorAll<HTMLElement>(
       "[data-message-author-role='assistant'] .markdown, [data-message-author-role='assistant']"
     );
+    const nodes = deduplicateNestedNodes(rawNodes);
     const seen = new Set<string>();
     const results: ObservedAssistantMessage[] = [];
     nodes.forEach((node, idx) => {
@@ -25,7 +28,7 @@ export class ChatGptAdapter implements SiteAdapter {
       const id = container.getAttribute("data-message-id") ?? `chatgpt-msg-${idx}`;
       if (seen.has(id)) return;
       seen.add(id);
-      const text = (node.textContent ?? "").trim();
+      const text = extractStructuredText(node);
       if (text.length > 0) {
         results.push({ messageId: id, maskedText: text });
       }
@@ -34,11 +37,13 @@ export class ChatGptAdapter implements SiteAdapter {
   }
 
   readConversationTurns(doc: Document): ThreadTurn[] {
-    const nodes = doc.querySelectorAll<HTMLElement>("[data-message-author-role]");
+    const nodes = deduplicateNestedNodes(
+      doc.querySelectorAll<HTMLElement>("[data-message-author-role]")
+    );
     const turns: ThreadTurn[] = [];
     nodes.forEach((node) => {
       const role = node.getAttribute("data-message-author-role") ?? "assistant";
-      const content = (node.textContent ?? "").trim();
+      const content = extractStructuredText(node);
       if (content) {
         turns.push({ role: role === "user" ? "user" : "assistant", content });
       }
@@ -48,7 +53,7 @@ export class ChatGptAdapter implements SiteAdapter {
 
   private getComposer(doc: Document): HTMLElement | null {
     return doc.querySelector<HTMLElement>(
-      "#prompt-textarea, div#prompt-textarea[contenteditable='true'], textarea[data-id='root']"
+      "#prompt-textarea, div#prompt-textarea[contenteditable='true'], div.ProseMirror[contenteditable='true'], textarea[data-id='root']"
     );
   }
 

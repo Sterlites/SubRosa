@@ -68,6 +68,26 @@ function installChromeMock(
             },
           };
         }
+        if (req.action === "session_list") {
+          return {
+            ok: true,
+            response: {
+              request_id: req.request_id,
+              ok: true,
+              data: { type: "sessions", value: { sessions: [] } },
+            },
+          };
+        }
+        if (req.action === "thread_list") {
+          return {
+            ok: true,
+            response: {
+              request_id: req.request_id,
+              ok: true,
+              data: { type: "thread_checkpoints", value: { checkpoints: [] } },
+            },
+          };
+        }
         return onNative(req, emitStream);
       }),
     },

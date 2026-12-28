@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -9,7 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{SecretKey, SecretString};
 use crate::error::{CoreError, CoreResult};
-use crate::ipc::protocol::{ThreadCheckpointDto, ThreadTurn, VaultEntryDto};
+use crate::ipc::protocol::{SessionSummaryDto, ThreadCheckpointDto, ThreadTurn, VaultEntryDto};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -25,9 +27,9 @@ pub struct StoredThreadCheckpoint {
     pub created_at: String,
 }
 
-/// Encrypted SQLCipher vault for PII mappings, custom terms, allowlists, and thread checkpoints.
+/// Encrypted SQLCipher vault for PII mappings, custom terms, allowlists, token aliases, and thread checkpoints.
 pub struct VaultDb {
-    conn: Connection,
+    conn: Mutex<Connection>,
     key: SecretKey,
 }
 
@@ -60,13 +62,23 @@ impl VaultDb {
             ));
         }
 
-        let vault = Self { conn, key };
+        let vault = Self {
+            conn: Mutex::new(conn),
+            key,
+        };
         vault.init_schema()?;
         Ok(vault)
     }
 
+    fn lock_conn(&self) -> CoreResult<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| CoreError::Vault("Vault connection mutex poisoned".into()))
+    }
+
     fn init_schema(&self) -> CoreResult<()> {
-        self.conn.execute_batch(
+        let conn = self.lock_conn()?;
+        conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS mappings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL,
@@ -84,6 +96,14 @@ impl VaultDb {
                 ON mappings(session_id, dedup_hash);
             CREATE INDEX IF NOT EXISTS idx_mappings_session_type
                 ON mappings(session_id, entity_type);
+
+            CREATE TABLE IF NOT EXISTS token_aliases (
+                session_id TEXT NOT NULL,
+                old_token TEXT NOT NULL,
+                target_token TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(session_id, old_token)
+            );
 
             CREATE TABLE IF NOT EXISTS custom_terms (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,9 +163,9 @@ impl VaultDb {
         let secret = SecretString::new(plaintext.trim());
         let hash = self.dedup_hash(session_id, secret.as_str());
         let now = Utc::now().to_rfc3339();
+        let conn = self.lock_conn()?;
 
-        let existing: Option<String> = self
-            .conn
+        let existing: Option<String> = conn
             .query_row(
                 "SELECT token FROM mappings WHERE session_id = ?1 AND dedup_hash = ?2",
                 params![session_id, hash],
@@ -154,7 +174,7 @@ impl VaultDb {
             .optional()?;
 
         if let Some(token) = existing {
-            self.conn.execute(
+            conn.execute(
                 "UPDATE mappings SET usage_count = usage_count + 1, updated_at = ?1
                  WHERE session_id = ?2 AND token = ?3",
                 params![now, session_id, token],
@@ -162,10 +182,10 @@ impl VaultDb {
             return Ok(token);
         }
 
-        let next_index = self.next_entity_index(session_id, &clean_type)?;
+        let next_index = next_entity_index_locked(&conn, session_id, &clean_type)?;
         let token = format!("[[{clean_type}_{next_index}]]");
 
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO mappings (session_id, dedup_hash, token, entity_type, plaintext, usage_count, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)",
             params![
@@ -181,28 +201,9 @@ impl VaultDb {
         Ok(token)
     }
 
-    fn next_entity_index(&self, session_id: &str, clean_type: &str) -> CoreResult<u64> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT token FROM mappings WHERE session_id = ?1 AND entity_type = ?2")?;
-        let rows = stmt.query_map(params![session_id, clean_type], |row| {
-            row.get::<_, String>(0)
-        })?;
-
-        let prefix = format!("[[{clean_type}_");
-        let mut max_idx = 0u64;
-        for row in rows {
-            let tok = row?;
-            if let Some(rest) = tok.strip_prefix(&prefix).and_then(|s| s.strip_suffix("]]"))
-                && let Ok(n) = rest.parse::<u64>()
-            {
-                max_idx = max_idx.max(n);
-            }
-        }
-        Ok(max_idx + 1)
-    }
-
     /// Upsert (create or edit) a vault entry by optional `token`.
+    /// When `entity_type` changes, records a redirect alias from the old token so earlier
+    /// chatbot replies referencing the old token still de-anonymize seamlessly.
     pub fn upsert_mapping(
         &self,
         session_id: &str,
@@ -221,52 +222,64 @@ impl VaultDb {
         let now = Utc::now().to_rfc3339();
         let hash = self.dedup_hash(session_id, secret.as_str());
 
-        if let Some(existing_token) = token
-            && let Some(existing_entry) = self.get_entry_by_token(session_id, existing_token)?
-        {
-            // Check whether another mapping in the same session already owns this plaintext hash.
-            let colliding_token: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT token FROM mappings WHERE session_id = ?1 AND dedup_hash = ?2 AND token != ?3",
-                    params![session_id, hash, existing_token],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(other) = colliding_token {
-                return Err(CoreError::InvalidRequest(format!(
-                    "Plaintext is already mapped to {other} in this session"
-                )));
-            }
+        if let Some(existing_token) = token {
+            let conn = self.lock_conn()?;
+            if let Some(existing_entry) =
+                get_entry_by_token_locked(&conn, session_id, existing_token)?
+            {
+                let colliding_token: Option<String> = conn
+                    .query_row(
+                        "SELECT token FROM mappings WHERE session_id = ?1 AND dedup_hash = ?2 AND token != ?3",
+                        params![session_id, hash, existing_token],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(other) = colliding_token {
+                    return Err(CoreError::InvalidRequest(format!(
+                        "Plaintext is already mapped to {other} in this session"
+                    )));
+                }
 
-            // If entity_type changed, allocate a matching token prefix so token and entity_type never diverge.
-            let target_token = if existing_entry.entity_type != clean_type {
-                let next_index = self.next_entity_index(session_id, &clean_type)?;
-                format!("[[{clean_type}_{next_index}]]")
-            } else {
-                existing_token.to_string()
-            };
+                let target_token = if existing_entry.entity_type != clean_type {
+                    let next_index = next_entity_index_locked(&conn, session_id, &clean_type)?;
+                    format!("[[{clean_type}_{next_index}]]")
+                } else {
+                    existing_token.to_string()
+                };
 
-            let updated = self.conn.execute(
-                "UPDATE mappings
-                 SET token = ?1, entity_type = ?2, plaintext = ?3, dedup_hash = ?4, updated_at = ?5
-                 WHERE session_id = ?6 AND token = ?7",
-                params![
-                    target_token,
-                    clean_type,
-                    secret.as_str(),
-                    hash,
-                    now,
-                    session_id,
-                    existing_token
-                ],
-            )?;
-            if updated > 0 {
-                return self
-                    .get_entry_by_token(session_id, &target_token)?
-                    .ok_or_else(|| {
-                        CoreError::Vault(format!("Updated token {target_token} disappeared"))
-                    });
+                let updated = conn.execute(
+                    "UPDATE mappings
+                     SET token = ?1, entity_type = ?2, plaintext = ?3, dedup_hash = ?4, updated_at = ?5
+                     WHERE session_id = ?6 AND token = ?7",
+                    params![
+                        target_token,
+                        clean_type,
+                        secret.as_str(),
+                        hash,
+                        now,
+                        session_id,
+                        existing_token
+                    ],
+                )?;
+                if updated > 0 {
+                    if target_token != existing_token {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO token_aliases (session_id, old_token, target_token, created_at)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![session_id, existing_token, target_token, now],
+                        )?;
+                        // Repoint any chained aliases pointing to existing_token.
+                        conn.execute(
+                            "UPDATE token_aliases SET target_token = ?1
+                             WHERE session_id = ?2 AND target_token = ?3",
+                            params![target_token, session_id, existing_token],
+                        )?;
+                    }
+                    return get_entry_by_token_locked(&conn, session_id, &target_token)?
+                        .ok_or_else(|| {
+                            CoreError::Vault(format!("Updated token {target_token} disappeared"))
+                        });
+                }
             }
         }
 
@@ -280,24 +293,8 @@ impl VaultDb {
         session_id: &str,
         token: &str,
     ) -> CoreResult<Option<VaultEntryDto>> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT token, entity_type, plaintext, created_at, usage_count
-                 FROM mappings WHERE session_id = ?1 AND token = ?2",
-                params![session_id, token],
-                |r| {
-                    Ok(VaultEntryDto {
-                        token: r.get(0)?,
-                        entity_type: r.get(1)?,
-                        plaintext: r.get(2)?,
-                        created_at: r.get(3)?,
-                        usage_count: r.get::<_, i64>(4)? as u64,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(row)
+        let conn = self.lock_conn()?;
+        get_entry_by_token_locked(&conn, session_id, token)
     }
 
     /// List all vault entries for `session_id`, optionally filtered by a case-insensitive substring.
@@ -306,7 +303,8 @@ impl VaultDb {
         session_id: &str,
         query: Option<&str>,
     ) -> CoreResult<Vec<VaultEntryDto>> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
             "SELECT token, entity_type, plaintext, created_at, usage_count
              FROM mappings WHERE session_id = ?1
              ORDER BY id ASC",
@@ -353,10 +351,17 @@ impl VaultDb {
             .get_entry_by_token(session_id, token)?
             .ok_or_else(|| CoreError::Vault(format!("Token {token} not found in session")))?;
 
-        self.conn.execute(
-            "DELETE FROM mappings WHERE session_id = ?1 AND token = ?2",
-            params![session_id, token],
-        )?;
+        {
+            let conn = self.lock_conn()?;
+            conn.execute(
+                "DELETE FROM mappings WHERE session_id = ?1 AND token = ?2",
+                params![session_id, token],
+            )?;
+            conn.execute(
+                "DELETE FROM token_aliases WHERE session_id = ?1 AND (old_token = ?2 OR target_token = ?2)",
+                params![session_id, token],
+            )?;
+        }
 
         if add_to_allowlist {
             self.add_allowlist(session_id, &entry.plaintext)?;
@@ -365,7 +370,8 @@ impl VaultDb {
         Ok((entry.plaintext, add_to_allowlist))
     }
 
-    /// Resolve a canonical `(entity_type, index)` pair (e.g., `("PERSON", 1)`) back to plaintext.
+    /// Resolve a canonical `(entity_type, index)` pair (e.g., `("PERSON", 1)`) back to plaintext,
+    /// following any `token_aliases` created when a user reclassified a token type.
     pub fn resolve_by_type_and_index(
         &self,
         session_id: &str,
@@ -373,21 +379,37 @@ impl VaultDb {
         index: u64,
     ) -> CoreResult<Option<String>> {
         let canonical = format!("[[{}_{}]]", sanitize_entity_type(entity_type), index);
-        let plain: Option<String> = self
-            .conn
+        let conn = self.lock_conn()?;
+        let direct: Option<String> = conn
             .query_row(
                 "SELECT plaintext FROM mappings WHERE session_id = ?1 AND token = ?2",
                 params![session_id, canonical],
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(plain)
+        if direct.is_some() {
+            return Ok(direct);
+        }
+
+        let aliased: Option<String> = conn
+            .query_row(
+                "SELECT m.plaintext
+                 FROM token_aliases a
+                 JOIN mappings m
+                   ON m.session_id = a.session_id AND m.token = a.target_token
+                 WHERE a.session_id = ?1 AND a.old_token = ?2",
+                params![session_id, canonical],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(aliased)
     }
 
     /// Return all `(token, plaintext)` pairs for `PERSON` entities in this session
     /// to support single-token `PERSON` coreference (e.g., "Mr. Sharma" -> `[[PERSON_1]]`).
     pub fn list_person_entries(&self, session_id: &str) -> CoreResult<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
             "SELECT token, plaintext FROM mappings
              WHERE session_id = ?1 AND entity_type = 'PERSON'
              ORDER BY id ASC",
@@ -416,7 +438,8 @@ impl VaultDb {
         }
         let hash = self.dedup_hash(session_id, clean);
         let now = Utc::now().to_rfc3339();
-        self.conn.execute(
+        let conn = self.lock_conn()?;
+        conn.execute(
             "INSERT INTO custom_terms (session_id, term_hash, term, entity_type, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(session_id, term_hash) DO UPDATE SET entity_type = excluded.entity_type",
@@ -431,8 +454,19 @@ impl VaultDb {
         Ok(())
     }
 
+    pub fn delete_custom_term(&self, session_id: &str, term: &str) -> CoreResult<bool> {
+        let hash = self.dedup_hash(session_id, term.trim());
+        let conn = self.lock_conn()?;
+        let removed = conn.execute(
+            "DELETE FROM custom_terms WHERE session_id = ?1 AND term_hash = ?2",
+            params![session_id, hash],
+        )?;
+        Ok(removed > 0)
+    }
+
     pub fn list_custom_terms(&self, session_id: &str) -> CoreResult<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
             "SELECT term, entity_type FROM custom_terms WHERE session_id = ?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![session_id], |r| {
@@ -452,7 +486,8 @@ impl VaultDb {
         }
         let hash = self.dedup_hash(session_id, clean);
         let now = Utc::now().to_rfc3339();
-        self.conn.execute(
+        let conn = self.lock_conn()?;
+        conn.execute(
             "INSERT OR IGNORE INTO session_allowlist (session_id, value_hash, original_value, created_at)
              VALUES (?1, ?2, ?3, ?4)",
             params![session_id, hash, clean, now],
@@ -460,10 +495,20 @@ impl VaultDb {
         Ok(())
     }
 
+    pub fn remove_allowlist(&self, session_id: &str, value: &str) -> CoreResult<bool> {
+        let hash = self.dedup_hash(session_id, value.trim());
+        let conn = self.lock_conn()?;
+        let removed = conn.execute(
+            "DELETE FROM session_allowlist WHERE session_id = ?1 AND value_hash = ?2",
+            params![session_id, hash],
+        )?;
+        Ok(removed > 0)
+    }
+
     pub fn is_allowlisted(&self, session_id: &str, value: &str) -> CoreResult<bool> {
         let hash = self.dedup_hash(session_id, value.trim());
-        let found: Option<i64> = self
-            .conn
+        let conn = self.lock_conn()?;
+        let found: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM session_allowlist WHERE session_id = ?1 AND value_hash = ?2",
                 params![session_id, hash],
@@ -474,7 +519,8 @@ impl VaultDb {
     }
 
     pub fn list_allowlisted(&self, session_id: &str) -> CoreResult<Vec<String>> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
             "SELECT original_value FROM session_allowlist WHERE session_id = ?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![session_id], |r| r.get::<_, String>(0))?;
@@ -485,21 +531,76 @@ impl VaultDb {
         Ok(out)
     }
 
-    /// Delete all mappings, custom terms, allowlist entries, and thread checkpoints for `session_id`.
+    /// List all known matter/case sessions with mapping and checkpoint counts.
+    pub fn list_sessions(&self) -> CoreResult<Vec<SessionSummaryDto>> {
+        let conn = self.lock_conn()?;
+        let mut summaries: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
+        {
+            let mut stmt =
+                conn.prepare("SELECT session_id, COUNT(*) FROM mappings GROUP BY session_id")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+            })?;
+            for row in rows {
+                let (sid, count) = row?;
+                summaries.entry(sid).or_default().0 = count;
+            }
+        }
+        {
+            let mut stmt =
+                conn.prepare("SELECT session_id, COUNT(*) FROM threads GROUP BY session_id")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+            })?;
+            for row in rows {
+                let (sid, count) = row?;
+                summaries.entry(sid).or_default().1 = count;
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT session_id FROM custom_terms
+                 UNION SELECT DISTINCT session_id FROM session_allowlist",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                summaries.entry(row?).or_default();
+            }
+        }
+
+        Ok(summaries
+            .into_iter()
+            .map(
+                |(session_id, (mapping_count, checkpoint_count))| SessionSummaryDto {
+                    session_id,
+                    mapping_count,
+                    checkpoint_count,
+                },
+            )
+            .collect())
+    }
+
+    /// Delete all mappings, aliases, custom terms, allowlist entries, and thread checkpoints for `session_id`.
     pub fn delete_session(&self, session_id: &str) -> CoreResult<usize> {
-        let removed_mappings = self.conn.execute(
+        let conn = self.lock_conn()?;
+        let removed_mappings = conn.execute(
             "DELETE FROM mappings WHERE session_id = ?1",
             params![session_id],
         )?;
-        self.conn.execute(
+        conn.execute(
+            "DELETE FROM token_aliases WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        conn.execute(
             "DELETE FROM custom_terms WHERE session_id = ?1",
             params![session_id],
         )?;
-        self.conn.execute(
+        conn.execute(
             "DELETE FROM session_allowlist WHERE session_id = ?1",
             params![session_id],
         )?;
-        self.conn.execute(
+        conn.execute(
             "DELETE FROM threads WHERE session_id = ?1",
             params![session_id],
         )?;
@@ -517,8 +618,9 @@ impl VaultDb {
         let checkpoint_id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         let turns_json = serde_json::to_string(turns)?;
+        let conn = self.lock_conn()?;
 
-        self.conn.execute(
+        conn.execute(
             "INSERT INTO threads (checkpoint_id, session_id, provider, title, turns_json, rescan_redactions, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -543,13 +645,46 @@ impl VaultDb {
         })
     }
 
+    pub fn list_thread_checkpoints(
+        &self,
+        session_id: &str,
+    ) -> CoreResult<Vec<ThreadCheckpointDto>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT checkpoint_id, session_id, provider, title, turns_json, rescan_redactions, created_at
+             FROM threads WHERE session_id = ?1
+             ORDER BY created_at DESC
+             LIMIT 25",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            let turns_json: String = r.get(4)?;
+            let turn_count = serde_json::from_str::<Vec<ThreadTurn>>(&turns_json)
+                .map(|t| t.len())
+                .unwrap_or(0);
+            Ok(ThreadCheckpointDto {
+                checkpoint_id: r.get(0)?,
+                session_id: r.get(1)?,
+                provider: r.get(2)?,
+                title: r.get(3)?,
+                turn_count,
+                rescan_redactions: r.get::<_, i64>(5)? as usize,
+                created_at: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn get_thread_checkpoint(
         &self,
         session_id: &str,
         checkpoint_id: &str,
     ) -> CoreResult<Option<StoredThreadCheckpoint>> {
-        let row = self
-            .conn
+        let conn = self.lock_conn()?;
+        let row = conn
             .query_row(
                 "SELECT checkpoint_id, session_id, provider, title, turns_json, rescan_redactions, created_at
                  FROM threads WHERE session_id = ?1 AND checkpoint_id = ?2",
@@ -592,6 +727,57 @@ impl VaultDb {
             None => Ok(None),
         }
     }
+}
+
+fn next_entity_index_locked(
+    conn: &Connection,
+    session_id: &str,
+    clean_type: &str,
+) -> CoreResult<u64> {
+    let mut stmt = conn.prepare(
+        "SELECT token FROM mappings WHERE session_id = ?1 AND entity_type = ?2
+         UNION
+         SELECT old_token FROM token_aliases WHERE session_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![session_id, clean_type], |row| {
+        row.get::<_, String>(0)
+    })?;
+
+    let prefix = format!("[[{clean_type}_");
+    let mut max_idx = 0u64;
+    for row in rows {
+        let tok = row?;
+        if let Some(rest) = tok.strip_prefix(&prefix).and_then(|s| s.strip_suffix("]]"))
+            && let Ok(n) = rest.parse::<u64>()
+        {
+            max_idx = max_idx.max(n);
+        }
+    }
+    Ok(max_idx + 1)
+}
+
+fn get_entry_by_token_locked(
+    conn: &Connection,
+    session_id: &str,
+    token: &str,
+) -> CoreResult<Option<VaultEntryDto>> {
+    let row = conn
+        .query_row(
+            "SELECT token, entity_type, plaintext, created_at, usage_count
+             FROM mappings WHERE session_id = ?1 AND token = ?2",
+            params![session_id, token],
+            |r| {
+                Ok(VaultEntryDto {
+                    token: r.get(0)?,
+                    entity_type: r.get(1)?,
+                    plaintext: r.get(2)?,
+                    created_at: r.get(3)?,
+                    usage_count: r.get::<_, i64>(4)? as u64,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
 }
 
 fn normalize_for_hash(value: &str) -> String {

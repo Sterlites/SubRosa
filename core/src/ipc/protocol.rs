@@ -72,14 +72,28 @@ pub enum RequestPayload {
     SessionDelete {
         target_session_id: String,
     },
+    SessionList,
+    CustomTermAdd {
+        term: String,
+        entity_type: String,
+    },
+    CustomTermDelete {
+        term: String,
+    },
+    AllowlistRemove {
+        value: String,
+    },
     ThreadCapture {
         provider: String,
         title: String,
         turns: Vec<ThreadTurn>,
     },
+    ThreadList,
     ThreadHandoff {
         checkpoint_id: String,
         mode: HandoffMode,
+        #[serde(default)]
+        task_template: Option<String>,
     },
 }
 
@@ -175,7 +189,19 @@ pub enum ResponsePayload {
         session_id: String,
         removed_mappings: usize,
     },
+    Sessions {
+        sessions: Vec<SessionSummaryDto>,
+    },
+    CustomTermUpdated {
+        custom_terms: Vec<String>,
+    },
+    AllowlistUpdated {
+        allowlisted: Vec<String>,
+    },
     ThreadCaptured(ThreadCheckpointDto),
+    ThreadCheckpoints {
+        checkpoints: Vec<ThreadCheckpointDto>,
+    },
     ThreadHandoffBrief {
         checkpoint_id: String,
         mode: HandoffMode,
@@ -186,11 +212,22 @@ pub enum ResponsePayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionSummaryDto {
+    pub session_id: String,
+    pub mapping_count: usize,
+    pub checkpoint_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HealthPayload {
     pub status: String,
     pub version: String,
+    #[serde(default)]
+    pub protocol_version: String,
     pub uptime_secs: u64,
     pub ner_backend: String,
+    #[serde(default)]
+    pub ner_is_fallback: bool,
     pub ocr_backend: String,
     pub vault_encrypted: bool,
     pub os_platform: String,
@@ -222,6 +259,8 @@ pub struct DeanonymizeResult {
     pub restored_text: String,
     pub replacements_made: usize,
     pub fuzzy_matches: usize,
+    #[serde(default)]
+    pub unresolved_tokens: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

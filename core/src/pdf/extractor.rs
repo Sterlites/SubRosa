@@ -15,7 +15,9 @@ use crate::pdf::ocr::{OcrEngine, RenderedPage, run_adaptive_ocr};
 pub const PDF_CACHE_CAPACITY: usize = 12;
 
 /// Minimum native text characters per page before falling back to adaptive OCR.
-const MIN_NATIVE_CHARS_PER_PAGE: usize = 24;
+/// Set above typical watermark/header lines ("Confidential - Page 1 of 10") so scanned
+/// hybrid PDFs still trigger OCR.
+const MIN_NATIVE_CHARS_PER_PAGE: usize = 48;
 
 #[derive(Debug, Clone)]
 pub struct ExtractedPdf {
@@ -179,6 +181,13 @@ impl PdfExtractor {
 
     pub fn ocr_backend_name(&self) -> &'static str {
         self.ocr.backend_name()
+    }
+
+    /// Clear cached extracted PDF text from memory (called on session reset).
+    pub fn clear_cache(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
+        }
     }
 
     /// Extract clean text from raw PDF bytes (or plain UTF-8 fallback when a `.txt` buffer is passed),

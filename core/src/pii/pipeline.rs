@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
@@ -7,8 +7,8 @@ use crate::error::CoreResult;
 use crate::ipc::protocol::{AnonymizeResult, DeanonymizeResult, DetectedEntityDto};
 use crate::pii::gliner::{DEFAULT_PII_LABELS, NerEngine};
 use crate::pii::patterns::{
-    DetectedSpan, VaultProfile, count_operational_dates, detect_gmail_headers_and_salutations,
-    detect_structured_patterns, detect_vault_recall,
+    CompiledVaultRecall, DetectedSpan, VaultProfile, count_operational_dates,
+    detect_gmail_headers_and_salutations, detect_structured_patterns,
 };
 use crate::vault::VaultDb;
 
@@ -35,18 +35,147 @@ pub fn strip_existing_ai_token_note(input: &str) -> String {
 static RE_EXISTING_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[\[[A-Z][A-Z0-9_]*_[0-9]+\]\]").expect("valid token regex"));
 
-/// Matches canonical `[[LABEL_N]]` AND fuzzy LLM-drifted tokens like `[PERSON 1]`,
-/// `[PERSON_1]`, `[[PERSON 1]]`, `[[ ORG_2 ]]`.
+/// Matches canonical `[[LABEL_N]]` AND LLM-drifted variants such as:
+/// `[PERSON 1]`, `[PERSON_1]`, `[[PERSON 1]]`, `[[ ORG_2 ]]`, `[[PERSON\_1]]`,
+/// `[[person-1]]`, `[[IN PAN 1]]`, and possessives like `[[PERSON_1's]]`.
 static RE_FUZZY_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[{1,2}\s*([A-Z][A-Z0-9_]{1,24})[\s_]+([0-9]{1,6})\s*\]{1,2}")
-        .expect("valid fuzzy token regex")
+    Regex::new(
+        r"(?i)\[{1,2}\s*([a-z][a-z0-9]*(?:(?:\\?[\s_\-])[a-z0-9]+){0,3})(?:\\?[\s_\-]+)([0-9]{1,6})\s*(['’]s)?\s*\]{1,2}",
+    )
+    .expect("valid fuzzy token regex")
 });
 
 /// Matches single-token `PERSON` references (with optional honorific) for coreference resolution.
 static RE_SINGLE_PERSON_REF: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:(?:Mr|Mrs|Ms|Dr|Adv|Justice)\.?\s+)?([A-Z][a-z]{2,30})\b")
+    Regex::new(r"\b(?:(?:Mr|Mrs|Ms|Dr|Adv|Prof|Justice|Shri|Smt)\.?\s+)?([A-Z][a-z]{2,30})\b")
         .expect("valid single person ref regex")
 });
+
+/// Matches leading personal honorifics stripped when normalizing names for coreference lookup.
+static RE_LEADING_HONORIFIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:mr|mrs|ms|dr|adv|advocate|prof|justice|shri|smt|ca|cs)\.?\s+)+")
+        .expect("valid honorific regex")
+});
+
+/// Common English/legal/geographical words that must never trigger single-token PERSON coreference.
+fn is_coref_stopword(word_lower: &str) -> bool {
+    matches!(
+        word_lower,
+        "india"
+            | "indian"
+            | "legal"
+            | "law"
+            | "laws"
+            | "trust"
+            | "court"
+            | "high"
+            | "supreme"
+            | "bank"
+            | "power"
+            | "grant"
+            | "mark"
+            | "bill"
+            | "will"
+            | "may"
+            | "march"
+            | "april"
+            | "june"
+            | "july"
+            | "august"
+            | "grace"
+            | "period"
+            | "notice"
+            | "order"
+            | "act"
+            | "claim"
+            | "clause"
+            | "party"
+            | "state"
+            | "board"
+            | "north"
+            | "south"
+            | "east"
+            | "west"
+            | "new"
+            | "old"
+            | "first"
+            | "second"
+            | "general"
+            | "special"
+            | "limited"
+            | "private"
+            | "public"
+            | "union"
+            | "central"
+            | "national"
+            | "global"
+            | "capital"
+            | "group"
+            | "client"
+            | "case"
+            | "date"
+            | "time"
+            | "day"
+            | "days"
+            | "year"
+            | "years"
+            | "term"
+            | "terms"
+            | "right"
+            | "rights"
+            | "duty"
+            | "value"
+            | "fee"
+            | "fees"
+            | "tax"
+            | "share"
+            | "shares"
+            | "equity"
+            | "fund"
+            | "funds"
+            | "bond"
+            | "bonds"
+            | "dear"
+            | "regards"
+            | "counsel"
+            | "judge"
+            | "justice"
+            | "advocate"
+            | "director"
+            | "partner"
+            | "manager"
+            | "secretary"
+            | "chairman"
+            | "president"
+            | "delhi"
+            | "mumbai"
+            | "chennai"
+            | "kolkata"
+            | "bangalore"
+            | "bengaluru"
+            | "hyderabad"
+            | "pune"
+            | "london"
+            | "york"
+            | "singapore"
+            | "dubai"
+    )
+}
+
+/// Normalize a fuzzy-matched entity label (e.g. `in\_pan` or `IN PAN`) into canonical `IN_PAN`.
+fn normalize_fuzzy_label(raw: &str) -> String {
+    let stripped = raw.replace('\\', "");
+    stripped
+        .trim()
+        .to_uppercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+        .split('_')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
 
 /// Compute UTF-8 byte-offset `(start_byte, end_byte)` windows for sliding-window chunking.
 pub fn compute_char_windows(
@@ -121,7 +250,7 @@ impl PiiPipeline {
             .map(|m| (m.start(), m.end()))
             .collect();
 
-        // Build recall dictionary from existing vault entries, custom terms, and vault_profile.json.
+        // Build recall automaton ONCE per call from existing vault entries, custom terms, and profile.
         let mut known_entries: Vec<(String, String)> = Vec::new();
         for entry in vault.list_mappings(session_id, None)? {
             known_entries.push((entry.plaintext, entry.entity_type));
@@ -132,6 +261,14 @@ impl PiiPipeline {
         for prof in &self.profile.entries {
             known_entries.push((prof.value.clone(), prof.entity_type.clone()));
         }
+        let recall = CompiledVaultRecall::compile(&known_entries);
+
+        // Preload allowlist hashes ONCE per call so errors fail closed instead of silently skipping.
+        let allowlist_hashes: HashSet<String> = vault
+            .list_allowlisted(session_id)?
+            .into_iter()
+            .map(|v| vault.dedup_hash(session_id, v.trim()))
+            .collect();
 
         // Run sliding-window chunking across the full document.
         let windows = compute_char_windows(text, CHUNK_SIZE_CHARS, CHUNK_OVERLAP_CHARS);
@@ -140,15 +277,15 @@ impl PiiPipeline {
         for (win_start, win_end) in windows {
             let slice = &text[win_start..win_end];
             let mut local_spans = Vec::new();
-            local_spans.extend(detect_vault_recall(slice, &known_entries));
+            local_spans.extend(recall.detect(slice));
             local_spans.extend(detect_gmail_headers_and_salutations(slice));
             local_spans.extend(detect_structured_patterns(slice));
             local_spans.extend(self.ner.detect_entities(slice, DEFAULT_PII_LABELS)?);
 
             for mut span in local_spans {
-                // Operational Date Preservation: never mask generic DATE entities from NER;
-                // only explicit DOB spans are masked.
-                if span.entity_type.eq_ignore_ascii_case("DATE") {
+                // Operational Date Preservation: never mask generic DATE entities from statistical NER;
+                // explicit DOB spans and user-added custom terms/profile entries typed DATE stay masked.
+                if span.entity_type.eq_ignore_ascii_case("DATE") && span.source != "vault_recall" {
                     continue;
                 }
                 span.start += win_start;
@@ -168,9 +305,10 @@ impl PiiPipeline {
             if overlaps_token {
                 return false;
             }
-            !vault
-                .is_allowlisted(session_id, &span.text)
-                .unwrap_or(false)
+            if allowlist_hashes.is_empty() {
+                return true;
+            }
+            !allowlist_hashes.contains(&vault.dedup_hash(session_id, span.text.trim()))
         });
 
         let mut resolved = resolve_overlaps_confidence_then_length(candidates);
@@ -185,7 +323,19 @@ impl PiiPipeline {
         let mut span_tokens: Vec<(DetectedSpan, String)> =
             Vec::with_capacity(primary_spans.len() + single_person_spans.len());
         for span in primary_spans {
-            let token = vault.get_or_create_token(session_id, &span.entity_type, &span.text)?;
+            let clean_val = if span.entity_type == "PERSON" {
+                RE_LEADING_HONORIFIC
+                    .replace(span.text.trim(), "")
+                    .to_string()
+            } else {
+                span.text.clone()
+            };
+            let lookup_text = if clean_val.is_empty() {
+                span.text.as_str()
+            } else {
+                clean_val.as_str()
+            };
+            let token = vault.get_or_create_token(session_id, &span.entity_type, lookup_text)?;
             span_tokens.push((span, token));
         }
 
@@ -214,6 +364,7 @@ impl PiiPipeline {
             &span_tokens,
             vault,
             session_id,
+            &allowlist_hashes,
         );
         span_tokens.extend(coref_spans);
 
@@ -277,7 +428,8 @@ impl PiiPipeline {
         })
     }
 
-    /// Restore canonical `[[LABEL_N]]` and fuzzy LLM-drifted placeholders (`[PERSON 1]`, etc.)
+    /// Restore canonical `[[LABEL_N]]` and fuzzy LLM-drifted placeholders (`[PERSON 1]`,
+    /// `[[PERSON\_1]]`, `[[person-1]]`, `[[IN PAN 1]]`, `[[PERSON_1's]]`, etc.)
     /// back to plaintext strictly inside the isolated local host / sidepanel channel.
     pub fn deanonymize_text(
         &self,
@@ -289,34 +441,44 @@ impl PiiPipeline {
         let mut last = 0usize;
         let mut replacements_made = 0usize;
         let mut fuzzy_matches = 0usize;
+        let mut unresolved_set: HashSet<String> = HashSet::new();
 
         for caps in RE_FUZZY_TOKEN.captures_iter(text) {
             let full = caps.get(0).expect("full match");
-            let label = caps.get(1).expect("label group").as_str();
+            let raw_label = caps.get(1).expect("label group").as_str();
             let num_str = caps.get(2).expect("index group").as_str();
+            let possessive = caps.get(3).map(|m| m.as_str()).unwrap_or("");
 
             let Ok(index) = num_str.parse::<u64>() else {
                 continue;
             };
+            let label = normalize_fuzzy_label(raw_label);
+            let canonical = format!("[[{label}_{index}]]");
 
-            if let Some(plaintext) = vault.resolve_by_type_and_index(session_id, label, index)? {
+            if let Some(plaintext) = vault.resolve_by_type_and_index(session_id, &label, index)? {
                 restored.push_str(&text[last..full.start()]);
                 restored.push_str(&plaintext);
+                restored.push_str(possessive);
                 last = full.end();
                 replacements_made += 1;
 
-                let canonical = format!("[[{label}_{index}]]");
-                if full.as_str() != canonical {
+                if full.as_str() != canonical || !possessive.is_empty() {
                     fuzzy_matches += 1;
                 }
+            } else if full.as_str().starts_with("[[") && full.as_str().ends_with("]]") {
+                unresolved_set.insert(canonical);
             }
         }
         restored.push_str(&text[last..]);
+
+        let mut unresolved_tokens: Vec<String> = unresolved_set.into_iter().collect();
+        unresolved_tokens.sort();
 
         Ok(DeanonymizeResult {
             restored_text: restored,
             replacements_made,
             fuzzy_matches,
+            unresolved_tokens,
         })
     }
 }
@@ -347,7 +509,8 @@ fn resolve_overlaps_confidence_then_length(mut spans: Vec<DetectedSpan>) -> Vec<
 fn build_person_coref_map(person_entries: &[(String, String)]) -> HashMap<String, Option<String>> {
     let mut name_part_to_token: HashMap<String, Option<String>> = HashMap::new();
     for (token, full_name) in person_entries {
-        let parts: Vec<&str> = full_name.split_whitespace().collect();
+        let stripped = RE_LEADING_HONORIFIC.replace(full_name.trim(), "");
+        let parts: Vec<&str> = stripped.split_whitespace().collect();
         if parts.len() < 2 {
             continue;
         }
@@ -357,6 +520,9 @@ fn build_person_coref_map(person_entries: &[(String, String)]) -> HashMap<String
                 continue;
             }
             let key = clean.to_lowercase();
+            if is_coref_stopword(&key) {
+                continue;
+            }
             name_part_to_token
                 .entry(key)
                 .and_modify(|slot| {
@@ -371,6 +537,7 @@ fn build_person_coref_map(person_entries: &[(String, String)]) -> HashMap<String
     name_part_to_token
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_single_token_person_coreference(
     text: &str,
     person_entries: &[(String, String)],
@@ -378,6 +545,7 @@ fn detect_single_token_person_coreference(
     existing_spans: &[(DetectedSpan, String)],
     vault: &VaultDb,
     session_id: &str,
+    allowlist_hashes: &HashSet<String>,
 ) -> Vec<(DetectedSpan, String)> {
     let name_part_to_token = build_person_coref_map(person_entries);
 
@@ -402,9 +570,8 @@ fn detect_single_token_person_coreference(
             continue;
         }
 
-        if vault
-            .is_allowlisted(session_id, full_match.as_str())
-            .unwrap_or(false)
+        if !allowlist_hashes.is_empty()
+            && allowlist_hashes.contains(&vault.dedup_hash(session_id, full_match.as_str().trim()))
         {
             continue;
         }

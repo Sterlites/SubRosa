@@ -76,12 +76,21 @@ pub fn collect_library_search_dirs(models_dir: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
-/// Initialize an ONNX Runtime environment without panicking if `onnxruntime` is absent.
-/// Searches `ORT_DYLIB_PATH`, `model_dirs`, `exe_dir`, `repo_root`, CWD, and finally the OS loader.
+/// Initialize (or reuse) a single process-wide ONNX Runtime environment without panicking if
+/// `onnxruntime` is absent. Searches `ORT_DYLIB_PATH`, `model_dirs`, `exe_dir`, `repo_root`,
+/// CWD, and finally the OS loader. Sharing one `OnceLock` prevents `ort::init_from` conflicts
+/// when both GLiNER and PaddleOCR load in the same host process.
 pub(crate) fn init_ort_environment(
     app_name: &str,
     model_dirs: &[&Path],
 ) -> Result<ort::environment::Environment, String> {
+    use std::sync::OnceLock;
+
+    static SHARED_ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+    if let Some(env) = SHARED_ORT_ENV.get() {
+        return Ok(env.clone());
+    }
+
     let dll_name = format!(
         "{}onnxruntime{}",
         std::env::consts::DLL_PREFIX,
@@ -119,11 +128,13 @@ pub(crate) fn init_ort_environment(
     for candidate in candidates {
         match ort::init_from(&candidate) {
             Ok(builder) => {
-                return builder
+                let env = builder
                     .with_name(app_name)
                     .with_telemetry(false)
                     .build()
-                    .map_err(|e| format!("Failed to initialize ORT environment: {e}"));
+                    .map_err(|e| format!("Failed to initialize ORT environment: {e}"))?;
+                let _ = SHARED_ORT_ENV.set(env.clone());
+                return Ok(SHARED_ORT_ENV.get().cloned().unwrap_or(env));
             }
             Err(err) => {
                 last_err = format!(

@@ -1,20 +1,12 @@
 import type { ThreadTurn } from "../shared/types.js";
 import {
+  deduplicateNestedNodes,
+  extractStructuredText,
   readFromComposerElement,
   writeIntoComposerElement,
   type ObservedAssistantMessage,
   type SiteAdapter,
 } from "./base.js";
-
-/**
- * Keep only the innermost matched nodes when a selector matches both an outer
- * streaming wrapper (e.g. `[data-is-streaming]`) and an inner message element
- * (e.g. `.font-claude-message` / `.font-claude-response`).
- */
-function deduplicateNestedNodes(nodes: NodeListOf<HTMLElement>): HTMLElement[] {
-  const list = Array.from(nodes);
-  return list.filter((node) => !list.some((other) => other !== node && node.contains(other)));
-}
 
 export class ClaudeAdapter implements SiteAdapter {
   readonly provider = "claude" as const;
@@ -30,7 +22,7 @@ export class ClaudeAdapter implements SiteAdapter {
     const nodes = deduplicateNestedNodes(rawNodes);
     const results: ObservedAssistantMessage[] = [];
     nodes.forEach((node, idx) => {
-      const text = (node.textContent ?? "").trim();
+      const text = extractStructuredText(node);
       if (text.length > 0) {
         const id =
           node.getAttribute("data-message-id") ??
@@ -49,7 +41,7 @@ export class ClaudeAdapter implements SiteAdapter {
     const nodes = deduplicateNestedNodes(rawNodes);
     const turns: ThreadTurn[] = [];
     nodes.forEach((node) => {
-      const content = (node.textContent ?? "").trim();
+      const content = extractStructuredText(node);
       if (!content) return;
       const isUser =
         node.getAttribute("data-testid") === "user-message" ||
