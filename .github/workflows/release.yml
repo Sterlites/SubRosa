@@ -92,6 +92,22 @@ jobs:
           Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipName -Force
           $Hash = (Get-FileHash -Algorithm SHA256 $ZipName).Hash.ToLower()
           "$Hash  $ZipName" | Set-Content -Encoding ASCII "$ZipName.sha256"
+
+          $StandaloneHost = "legal-privacy-shield-host-win64.exe"
+          Copy-Item "target\release\legal-privacy-shield-host.exe" $StandaloneHost -Force
+          $HostHash = (Get-FileHash -Algorithm SHA256 $StandaloneHost).Hash.ToLower()
+          "$HostHash  $StandaloneHost" | Set-Content -Encoding ASCII "$StandaloneHost.sha256"
+
+          $Meta = [ordered]@{
+            version    = $Pkg.version
+            tag        = $Tag
+            commit     = "${{ github.sha }}"
+            built_at   = (Get-Date).ToUniversalTime().ToString("o")
+            host_sha256 = $HostHash
+            zip_sha256  = $Hash
+          }
+          $Meta | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 "release-meta.json"
+
           echo "RELEASE_TAG=$Tag" >> $env:GITHUB_ENV
           echo "ZIP_NAME=$ZipName" >> $env:GITHUB_ENV
 
@@ -105,3 +121,6 @@ jobs:
           files: |
             ${{ env.ZIP_NAME }}
             ${{ env.ZIP_NAME }}.sha256
+            legal-privacy-shield-host-win64.exe
+            legal-privacy-shield-host-win64.exe.sha256
+            release-meta.json
