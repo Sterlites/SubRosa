@@ -1,0 +1,69 @@
+#!/usr/bin/env sh
+set -eu
+
+if [ "${SUBROSA_SKIP_POST_MERGE:-0}" = "1" ]; then
+  exit 0
+fi
+
+# Only auto-run the Windows updater on Windows (Git Bash / MSYS / Cygwin).
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW*|MSYS*|CYGWIN*) ;;
+  *) exit 0 ;;
+esac
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+UPDATE_SCRIPT="$REPO_ROOT/scripts/update.ps1"
+if [ ! -f "$UPDATE_SCRIPT" ]; then
+  exit 0
+fi
+
+CHANGED=""
+if git rev-parse --verify -q ORIG_HEAD >/dev/null 2>&1; then
+  CHANGED="$(git diff-tree -r --name-only --no-commit-id ORIG_HEAD HEAD 2>/dev/null || true)"
+fi
+
+NEEDS_UPDATE=0
+if [ ! -f "$REPO_ROOT/extension/dist/background.js" ] || [ ! -f "$REPO_ROOT/target/release/legal-privacy-shield-host.exe" ]; then
+  NEEDS_UPDATE=1
+elif printf '%s\n' "$CHANGED" | grep -Eq '^(extension/|core/|Cargo\.toml$|Cargo\.lock$|scripts/(download_models|update|setup)\.ps1$)'; then
+  NEEDS_UPDATE=1
+fi
+
+if [ "$NEEDS_UPDATE" -eq 0 ]; then
+  exit 0
+fi
+
+SKIP_MODELS_ARG="-SkipModels"
+if printf '%s\n' "$CHANGED" | grep -Eq '^scripts/download_models\.ps1$' \
+  || [ ! -f "$REPO_ROOT/models/onnxruntime.dll" ] \
+  || [ ! -f "$REPO_ROOT/models/pdfium.dll" ] \
+  || [ ! -f "$REPO_ROOT/models/paddleocr_v4_det.onnx" ] \
+  || [ ! -f "$REPO_ROOT/models/paddleocr_v4_rec.onnx" ] \
+  || [ ! -f "$REPO_ROOT/models/ppocr_keys_v1.txt" ]; then
+  SKIP_MODELS_ARG=""
+fi
+
+if command -v cygpath >/dev/null 2>&1; then
+  WIN_SCRIPT="$(cygpath -w "$UPDATE_SCRIPT")"
+else
+  WIN_SCRIPT="$UPDATE_SCRIPT"
+fi
+
+PS_EXE=""
+if command -v pwsh.exe >/dev/null 2>&1; then
+  PS_EXE="pwsh.exe"
+elif command -v powershell.exe >/dev/null 2>&1; then
+  PS_EXE="powershell.exe"
+fi
+
+if [ -z "$PS_EXE" ]; then
+  echo "[SubRosa post-merge] PowerShell not found; run .\\scripts\\update.ps1 -SkipPull manually." >&2
+  exit 0
+fi
+
+echo "[SubRosa post-merge] Changes detected — auto-updating local extension and native host..."
+if [ -n "$SKIP_MODELS_ARG" ]; then
+  SUBROSA_SKIP_POST_MERGE=1 "$PS_EXE" -NoProfile -ExecutionPolicy Bypass -File "$WIN_SCRIPT" -SkipPull "$SKIP_MODELS_ARG"
+else
+  SUBROSA_SKIP_POST_MERGE=1 "$PS_EXE" -NoProfile -ExecutionPolicy Bypass -File "$WIN_SCRIPT" -SkipPull
+fi

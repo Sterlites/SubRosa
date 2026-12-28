@@ -43,6 +43,16 @@ python .\scripts\export_models.py --output-dir models
 
 Then open `chrome://extensions`, `edge://extensions`, or `brave://extensions`, enable **Developer mode**, and click **Load unpacked** pointing to the `extension/` directory.
 
+### Automatic Updates (Zero-Compiler Supported)
+
+Run `.\scripts\update.ps1` once after cloning (or `.\scripts\setup.ps1`). Both scripts register `.githooks/` (`core.hooksPath`) so every future `git pull` (or `git pull --rebase`) automatically:
+- Stops any running host binary,
+- Downloads pinned models/DLLs only when missing or updated,
+- Rebuilds `extension/dist/` (running `npm ci` only when `package-lock.json` changes) and syncs `extension/manifest.json` without overwriting your RSA key,
+- Compiles `legal-privacy-shield-host.exe` locally if Cargo + MSVC C++ Build Tools are installed, **or automatically downloads the SHA-256-verified prebuilt binary from the latest GitHub Release** when no C++ compiler is present.
+
+> Note: Chromium does not allow external scripts to force-reload an unpacked extension on disk, so after an update click **Reload** once on `chrome://extensions` (or restart the browser) and reopen the side panel.
+
 ## Running Automated Tests
 
 ```powershell

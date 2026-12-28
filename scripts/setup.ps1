@@ -228,7 +228,16 @@ if (-not $SkipModels -and (Test-Path $DownloadModelsScript)) {
     Write-Host "[5/5] Skipping model download (-SkipModels specified)."
 }
 
+Write-Host ""
+$GitHooksDir = Join-Path $RepoRoot ".githooks"
+if ((Test-Path (Join-Path $RepoRoot ".git")) -and (Test-Path $GitHooksDir) -and (Get-Command "git" -ErrorAction SilentlyContinue)) {
+    & git -C $RepoRoot config --local core.hooksPath ".githooks"
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "Enabled automatic git pull hook (core.hooksPath = .githooks)." -ForegroundColor DarkGray
+    }
+}
+
 Write-Host "Setup complete!"
-Write-Host "  1. Build Rust host:      cargo build --release"
-Write-Host "  2. Build Extension:      cd extension; npm ci; npm run build"
+Write-Host "  1. Run updater (builds extension + host or fetches prebuilt binary): .\scripts\update.ps1 -SkipPull"
+Write-Host "  2. Future 'git pull' commands will auto-run the updater."
 Write-Host "  3. Load unpacked in Chrome/Edge/Brave from: $ExtDir"
