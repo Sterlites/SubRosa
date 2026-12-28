@@ -15,7 +15,7 @@ pub const OCR_CONFIDENCE_THRESHOLD: f32 = 0.75;
 const DBNET_PROB_THRESHOLD: f32 = 0.30;
 const REC_TARGET_HEIGHT: u32 = 48;
 const REC_MIN_WIDTH: u32 = 16;
-const REC_MAX_WIDTH: u32 = 1024;
+const REC_MAX_WIDTH: u32 = 2048;
 
 /// A rasterized PDF page ready for OCR inference.
 #[derive(Debug, Clone)]
@@ -271,6 +271,13 @@ impl OcrEngine for PaddleOcrOnnxEngine {
             }
             let timesteps = rec_shape[1].max(0) as usize;
             let num_classes = rec_shape[2].max(0) as usize;
+            let expected_classes = loaded.charset.len() + 1;
+            if num_classes > expected_classes + 4 || num_classes + 4 < expected_classes {
+                return Err(CoreError::Pdf(format!(
+                    "PaddleOCR dictionary mismatch: model outputs {num_classes} classes but dictionary has {} chars (expected ~{expected_classes}). Re-run scripts/download_models.ps1.",
+                    loaded.charset.len()
+                )));
+            }
 
             let (decoded, box_conf) =
                 decode_ctc_greedy(rec_logits, timesteps, num_classes, &loaded.charset);
@@ -300,7 +307,7 @@ impl OcrEngine for PaddleOcrOnnxEngine {
 }
 
 /// Load PaddleOCR character dictionary (`ppocr_keys_v1.txt` or `en_dict.txt`) from `models_dir`,
-/// falling back to printable ASCII characters so English legal text works out of the box.
+/// falling back to printable ASCII characters with a warning if no dictionary file is present.
 fn load_ppocr_charset(models_dir: Option<&Path>) -> Vec<String> {
     if let Some(dir) = models_dir {
         for filename in ["ppocr_keys_v1.txt", "en_dict.txt"] {
@@ -311,8 +318,10 @@ fn load_ppocr_charset(models_dir: Option<&Path>) -> Vec<String> {
                     .map(|line| line.trim_end_matches('\r').to_string())
                     .filter(|line| !line.is_empty())
                     .collect();
-                // PP-OCR appends a trailing space token to the dictionary.
-                chars.push(" ".to_string());
+                // PP-OCR dictionaries normally omit the trailing space token unless already present.
+                if chars.last().map(String::as_str) != Some(" ") {
+                    chars.push(" ".to_string());
+                }
                 if !chars.is_empty() {
                     return chars;
                 }
@@ -320,6 +329,9 @@ fn load_ppocr_charset(models_dir: Option<&Path>) -> Vec<String> {
         }
     }
 
+    tracing::warn!(
+        "No PaddleOCR dictionary (ppocr_keys_v1.txt / en_dict.txt) found; falling back to ASCII charset"
+    );
     // Printable ASCII fallback (0x20..=0x7E)
     (0x20u8..=0x7Eu8).map(|b| (b as char).to_string()).collect()
 }

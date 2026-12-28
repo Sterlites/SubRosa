@@ -21,6 +21,14 @@
       </div>
     </header>
 
+    <div class="session-bar">
+      <label class="session-label" for="session-select">Matter</label>
+      <select id="session-select" class="select-input session-select">
+        <option value="default-legal-case">default-legal-case</option>
+      </select>
+      <button id="new-session-btn" class="btn btn-secondary" type="button" title="Create a new isolated matter vault">+ New</button>
+    </div>
+
     <nav class="tab-bar" role="tablist">
       <button class="tab-btn active" data-tab="mask" role="tab" aria-selected="true">Mask &amp; Send</button>
       <button class="tab-btn" data-tab="mirror" role="tab" aria-selected="false">Live Mirror</button>
@@ -33,6 +41,7 @@
       <section id="tab-mask" class="tab-panel active">
         <div class="context-strip">
           <span id="tab-status-banner" class="context-pill context-neutral">Checking active tab...</span>
+          <span id="ner-status-badge" class="context-pill context-neutral">Checking NER...</span>
           <span id="ocr-status-badge" class="context-pill context-neutral">Checking OCR...</span>
         </div>
 
@@ -111,13 +120,23 @@
             Isolated <code>chrome-extension://</code> live mirror. Real client names never touch the host LLM DOM.
           </p>
         </div>
+        <div class="paste-restore-card">
+          <h2 class="diag-subheading" style="margin-top:0">Manual Paste-to-Restore</h2>
+          <textarea id="paste-restore-input" class="code-area" rows="3" placeholder="Paste any masked AI output (from Artifacts, Canvas, or another tool) to restore real values locally..."></textarea>
+          <div class="button-row">
+            <button id="paste-restore-btn" class="btn btn-primary" type="button">Restore Locally</button>
+            <button id="paste-restore-safe-copy-btn" class="btn btn-secondary" type="button" disabled>Cloud-Safe Copy</button>
+            <span id="paste-restore-status" class="muted-note"></span>
+          </div>
+          <pre id="paste-restore-output" class="mirror-card-body hidden"></pre>
+        </div>
         <div id="mirror-list" class="mirror-list"></div>
       </section>
 
       <!-- TAB 3: PORT & RESTORE -->
       <section id="tab-port" class="tab-panel">
         <p class="muted-note">
-          Capture the active masked thread, re-scan through the Rust PII firewall, store an encrypted checkpoint, and generate a cross-LLM Context Handoff Brief.
+          Capture a masked thread from any AI tab, re-scan its title and turns through the Rust firewall, and insert the handoff brief directly into another chatbot tab in the same matter.
         </p>
         <div class="button-row">
           <button id="capture-thread-btn" class="btn btn-primary" type="button">Capture Active Thread</button>
@@ -125,9 +144,20 @@
             <option value="compact">Compact (First 2 + Last 6 Turns)</option>
             <option value="full">Full Thread</option>
           </select>
+        </div>
+        <div class="toolbar-row">
+          <select id="checkpoint-select" class="select-input btn-grow">
+            <option value="">No checkpoints saved yet</option>
+          </select>
+          <select id="handoff-template-select" class="select-input">
+            <option value="continue">Continue</option>
+            <option value="critique">Critique &amp; Find Risks</option>
+            <option value="verify">Verify Facts &amp; Timelines</option>
+            <option value="synthesize">Synthesize Brief</option>
+          </select>
           <button id="generate-handoff-btn" class="btn btn-secondary" type="button">Generate Brief</button>
         </div>
-        <p id="checkpoint-meta" class="muted-note">No checkpoint captured in this tab yet.</p>
+        <p id="checkpoint-meta" class="muted-note">No checkpoint captured in this matter yet.</p>
         <textarea id="handoff-output" class="code-area" rows="9" readonly placeholder="Generated masked Context Handoff Brief will appear here..."></textarea>
         <div class="button-row">
           <button id="insert-handoff-btn" class="btn btn-primary" type="button">Insert Safe Text</button>
@@ -148,12 +178,20 @@
             <option value="PERSON">PERSON</option>
             <option value="ORG">ORG</option>
             <option value="CASE_REF">CASE_REF</option>
+            <option value="DATE">DATE</option>
             <option value="CUSTOM">CUSTOM</option>
           </select>
           <button class="btn btn-primary" type="submit">Add</button>
         </form>
 
         <div id="vault-list" class="vault-list"></div>
+
+        <div class="diagnostics-card">
+          <h3 class="diag-subheading" style="margin-top:0">Custom Protected Terms</h3>
+          <div id="custom-terms-list" class="chip-list"></div>
+          <h3 class="diag-subheading">Allowlisted Terms (Skipped)</h3>
+          <div id="allowlist-list" class="chip-list"></div>
+        </div>
 
         <div class="diagnostics-card">
           <h2>Engine &amp; Extension Diagnostics</h2>

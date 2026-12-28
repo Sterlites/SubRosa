@@ -14,7 +14,9 @@ import type {
   RequestEnvelope,
   RequestPayload,
   ResponseEnvelope,
+  SessionSummaryDto,
   StreamEvent,
+  ThreadCheckpointDto,
   ThreadTurn,
   VaultEntryDto,
 } from "../shared/types.js";
@@ -30,7 +32,7 @@ import {
   type TabContextState,
 } from "./tab_context.js";
 
-const SESSION_ID = "default-legal-case";
+const DEFAULT_SESSION_ID = "default-legal-case";
 const FALLBACK_TAB_ID = -1;
 const utf8Decoder = new TextDecoder();
 
@@ -38,6 +40,7 @@ interface BatchProgressContext {
   index: number;
   total: number;
   filename: string;
+  targetTabId?: number;
 }
 
 interface QueuedFilePayload {
@@ -46,6 +49,12 @@ interface QueuedFilePayload {
   bytes: Uint8Array;
 }
 
+let activeSessionId = DEFAULT_SESSION_ID;
+let knownSessions: SessionSummaryDto[] = [];
+let sharedCheckpoints: ThreadCheckpointDto[] = [];
+let sharedCheckpointId: string | null = null;
+let sharedCheckpointMeta = "No checkpoint captured in this matter yet.";
+let sharedHandoffOutput = "";
 let tabStore = new TabContextStore();
 let structuredLogger = new StructuredLogger(200);
 let logScopeFilter: "tab" | "all" = "tab";
@@ -139,7 +148,9 @@ async function bootstrapEngineOnOpen(): Promise<void> {
     await sendEngineControl("lps:engine_start");
   }
   await refreshHealth();
+  await refreshSessions();
   await refreshVault();
+  await refreshCheckpoints();
 }
 
 export function getTabContextStore(): TabContextStore {
@@ -223,7 +234,7 @@ function showToast(message: string, isError = false): void {
 async function sendNative(payload: RequestPayload): Promise<ResponseEnvelope> {
   const request: RequestEnvelope = {
     request_id: `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    session_id: SESSION_ID,
+    session_id: activeSessionId,
     ...payload,
   };
 
@@ -429,12 +440,12 @@ function syncDomFromContext(ctx: TabContextState): void {
 
   const checkpointMeta = document.getElementById("checkpoint-meta");
   if (checkpointMeta) {
-    checkpointMeta.textContent = ctx.checkpointMeta;
+    checkpointMeta.textContent = sharedCheckpointMeta;
   }
 
   const handoffOutput = document.getElementById("handoff-output") as HTMLTextAreaElement | null;
   if (handoffOutput) {
-    handoffOutput.value = ctx.handoffOutput;
+    handoffOutput.value = sharedHandoffOutput;
   }
 
   applyContextualUiForTab(ctx);
@@ -553,6 +564,13 @@ export function failProgress(errorMessage: string): void {
 
 function updateProgress(event: StreamEvent): void {
   if (activeBatchContext) {
+    if (
+      activeBatchContext.targetTabId !== undefined &&
+      tabStore.getActiveTabId() !== null &&
+      activeBatchContext.targetTabId !== tabStore.getActiveTabId()
+    ) {
+      return;
+    }
     const { index, total, filename } = activeBatchContext;
     const prefix = `File ${index} of ${total}: ${filename}`;
     const labelText = event.message ? `${prefix} — ${event.message}` : prefix;
@@ -630,6 +648,38 @@ function renderMaskedReview(): void {
   textEl.classList.toggle("hidden", ctx.reviewMode !== "text");
 }
 
+function restoreTokenInPreview(ctx: TabContextState, token: string, plaintext: string): void {
+  if (!ctx.maskedText.includes(token)) return;
+  let nextText = "";
+  let cursor = 0;
+  let shift = 0;
+  const nextEntities: AnonymizeResult["entities"] = [];
+  const sorted = [...ctx.entities].sort((a, b) => a.start - b.start);
+
+  for (const ent of sorted) {
+    if (ent.start < cursor || ent.end > ctx.maskedText.length) continue;
+    const prefix = ctx.maskedText.slice(cursor, ent.start);
+    nextText += prefix;
+    if (ent.token === token) {
+      nextText += plaintext;
+      shift += plaintext.length - (ent.end - ent.start);
+    } else {
+      nextText += ctx.maskedText.slice(ent.start, ent.end);
+      nextEntities.push({
+        ...ent,
+        start: ent.start + shift,
+        end: ent.end + shift,
+      });
+    }
+    cursor = ent.end;
+  }
+  nextText += ctx.maskedText.slice(cursor);
+  // Also replace any occurrences not tracked in entity pills.
+  ctx.maskedText = nextText.split(token).join(plaintext);
+  ctx.entities = nextEntities;
+  renderMaskedReview();
+}
+
 async function handlePillAction(token: string, entityType: string): Promise<void> {
   const action = window.prompt(
     `Edit vault entry for ${token} (${entityType}).\nType new plaintext value, or leave empty and press OK to unmask & allowlist:`
@@ -638,10 +688,13 @@ async function handlePillAction(token: string, entityType: string): Promise<void
 
   try {
     if (action.trim() === "") {
-      await sendNative({
+      const resp = await sendNative({
         action: "vault_unmask",
         params: { token, allowlist: true },
       });
+      if (resp.data?.type === "vault_unmasked") {
+        restoreTokenInPreview(getCurrentContext(), token, resp.data.value.plaintext);
+      }
       logEvent("INFO", "vault_unmask", `Unmasked and allowlisted ${token}`);
       showToast(`Unmasked & allowlisted ${token}`);
     } else {
@@ -703,6 +756,7 @@ export async function processFileBatch(
         index: activeFileIndex,
         total: files.length,
         filename: file.filename,
+        targetTabId,
       };
       showProgress(
         `File ${activeFileIndex} of ${files.length}: ${file.filename}`,
@@ -817,10 +871,115 @@ function renderMirrorList(): void {
     },
     onCopyMasked: (msg) => {
       void navigator.clipboard
-        .writeText(msg.maskedText)
-        .then(() => showToast("Copied masked reply"));
+        ?.writeText(msg.maskedText)
+        .then(() => showToast("Copied masked reply"))
+        .catch((err) => showToast(err instanceof Error ? err.message : "Clipboard copy failed", true));
     },
   });
+}
+
+function renderSessionSelector(): void {
+  const sel = document.getElementById("session-select") as HTMLSelectElement | null;
+  if (!sel) return;
+  const ids = new Set<string>([DEFAULT_SESSION_ID, activeSessionId]);
+  for (const s of knownSessions) {
+    ids.add(s.session_id);
+  }
+  sel.innerHTML = "";
+  for (const id of ids) {
+    const opt = document.createElement("option");
+    opt.value = id;
+    const summary = knownSessions.find((s) => s.session_id === id);
+    opt.textContent = summary
+      ? `${id} (${summary.mapping_count} tokens)`
+      : id;
+    opt.selected = id === activeSessionId;
+    sel.appendChild(opt);
+  }
+}
+
+async function refreshSessions(): Promise<void> {
+  try {
+    const resp = await sendNative({ action: "session_list" });
+    if (resp.data?.type === "sessions") {
+      knownSessions = resp.data.value.sessions;
+      renderSessionSelector();
+    }
+  } catch {
+    renderSessionSelector();
+  }
+}
+
+function renderCheckpointSelector(): void {
+  const sel = document.getElementById("checkpoint-select") as HTMLSelectElement | null;
+  if (!sel) return;
+  sel.innerHTML = "";
+  if (sharedCheckpoints.length === 0) {
+    const empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = "No checkpoints saved yet";
+    sel.appendChild(empty);
+    return;
+  }
+  for (const cp of sharedCheckpoints) {
+    const opt = document.createElement("option");
+    opt.value = cp.checkpoint_id;
+    const shortTitle = cp.title.length > 42 ? `${cp.title.slice(0, 42)}…` : cp.title;
+    opt.textContent = `[${cp.provider.toUpperCase()}] ${shortTitle} (${cp.turn_count} turns)`;
+    opt.selected = cp.checkpoint_id === sharedCheckpointId;
+    sel.appendChild(opt);
+  }
+}
+
+async function refreshCheckpoints(): Promise<void> {
+  try {
+    const resp = await sendNative({ action: "thread_list" });
+    if (resp.data?.type === "thread_checkpoints") {
+      sharedCheckpoints = resp.data.value.checkpoints;
+      if (!sharedCheckpointId && sharedCheckpoints.length > 0) {
+        const latest = sharedCheckpoints[0]!;
+        sharedCheckpointId = latest.checkpoint_id;
+        sharedCheckpointMeta = `Latest checkpoint from ${latest.provider.toUpperCase()} (${latest.turn_count} turns, ${latest.rescan_redactions} redactions)`;
+      }
+      renderCheckpointSelector();
+      const metaEl = document.getElementById("checkpoint-meta");
+      if (metaEl) metaEl.textContent = sharedCheckpointMeta;
+    }
+  } catch {
+    // Non-fatal if host is offline or older binary lacks thread_list.
+  }
+}
+
+function renderChipList(
+  containerId: string,
+  items: string[],
+  emptyLabel: string,
+  onRemove: (value: string) => void
+): void {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  el.innerHTML = "";
+  if (items.length === 0) {
+    const note = document.createElement("span");
+    note.className = "muted-note";
+    note.textContent = emptyLabel;
+    el.appendChild(note);
+    return;
+  }
+  for (const value of items) {
+    const chip = document.createElement("span");
+    chip.className = "term-chip";
+    const label = document.createElement("span");
+    label.textContent = value;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "term-chip-remove";
+    btn.textContent = "×";
+    btn.title = `Remove ${value}`;
+    btn.addEventListener("click", () => onRemove(value));
+    chip.append(label, btn);
+    el.appendChild(chip);
+  }
 }
 
 async function refreshVault(query?: string): Promise<void> {
@@ -832,14 +991,36 @@ async function refreshVault(query?: string): Promise<void> {
     if (resp.data?.type !== "vault_entries") return;
 
     const entries: VaultEntryDto[] = resp.data.value.entries;
+    const customTerms: string[] = resp.data.value.custom_terms ?? [];
+    const allowlisted: string[] = resp.data.value.allowlisted ?? [];
     tabStore.setVaultEntries(entries);
     renderMirrorList();
+
+    renderChipList("custom-terms-list", customTerms, "None yet.", (term) => {
+      void sendNative({ action: "custom_term_delete", params: { term } })
+        .then(() => {
+          showToast(`Removed custom term "${term}"`);
+          return refreshVault(query);
+        })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+    });
+    renderChipList("allowlist-list", allowlisted, "None yet.", (value) => {
+      void sendNative({ action: "allowlist_remove", params: { value } })
+        .then(() => {
+          showToast(`Removed "${value}" from allowlist`);
+          return refreshVault(query);
+        })
+        .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+    });
 
     const listEl = byId<HTMLDivElement>("vault-list");
     listEl.innerHTML = "";
 
     if (entries.length === 0) {
-      listEl.innerHTML = `<p class="muted-note">No mappings stored in this case session.</p>`;
+      const empty = document.createElement("p");
+      empty.className = "muted-note";
+      empty.textContent = "No mappings stored in this case session.";
+      listEl.appendChild(empty);
       return;
     }
 
@@ -851,7 +1032,14 @@ async function refreshVault(query?: string): Promise<void> {
       row.className = "vault-item-row";
 
       const meta = document.createElement("div");
-      meta.innerHTML = `<strong>${entry.token}</strong> <span class="muted-note">(${entry.entity_type} • ${entry.usage_count}x)</span><div>${escapeHtml(entry.plaintext)}</div>`;
+      const tokStrong = document.createElement("strong");
+      tokStrong.textContent = entry.token;
+      const typeSpan = document.createElement("span");
+      typeSpan.className = "muted-note";
+      typeSpan.textContent = ` (${entry.entity_type} • ${entry.usage_count}x)`;
+      const plainDiv = document.createElement("div");
+      plainDiv.textContent = entry.plaintext;
+      meta.append(tokStrong, typeSpan, plainDiv);
 
       const unmaskBtn = document.createElement("button");
       unmaskBtn.type = "button";
@@ -861,7 +1049,14 @@ async function refreshVault(query?: string): Promise<void> {
         void sendNative({
           action: "vault_unmask",
           params: { token: entry.token, allowlist: true },
-        }).then(() => refreshVault(query));
+        })
+          .then((res) => {
+            if (res.data?.type === "vault_unmasked") {
+              restoreTokenInPreview(getCurrentContext(), entry.token, res.data.value.plaintext);
+            }
+            return refreshVault(query);
+          })
+          .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
       });
 
       row.append(meta, unmaskBtn);
@@ -875,8 +1070,7 @@ async function refreshVault(query?: string): Promise<void> {
   }
 }
 
-async function refreshHealth(): Promise<void> {
-  const pill = byId<HTMLSpanElement>("host-status-pill");
+async function refreshHealth(): Promise<boolean> {
   const out = byId<HTMLPreElement>("diagnostics-output");
   try {
     const resp = await sendNative({ action: "health" });
@@ -899,6 +1093,23 @@ async function refreshHealth(): Promise<void> {
         ner: h.ner_backend,
         ocr: h.ocr_backend,
       });
+
+      const nerBadge = document.getElementById("ner-status-badge");
+      if (nerBadge) {
+        const isFallback =
+          h.ner_is_fallback === true || h.ner_backend === "gliner_heuristic_fallback";
+        if (isFallback) {
+          nerBadge.textContent = "NER: Regex Fallback (Run download_models.ps1)";
+          nerBadge.className = "context-pill context-warn";
+          nerBadge.title =
+            "GLiNER ONNX model is not installed in models/. Plain names/orgs without honorifics or suffixes may be missed until gliner_multi_pii_int8.onnx and tokenizer.json are provisioned.";
+        } else {
+          nerBadge.textContent = `NER: ${h.ner_backend}`;
+          nerBadge.className = "context-pill context-ok";
+          nerBadge.title = "Local GLiNER INT8 ONNX model is loaded and active.";
+        }
+      }
+
       const ocrBadge = document.getElementById("ocr-status-badge");
       if (ocrBadge) {
         if (h.ocr_backend === "paddleocr_v4_onnx") {
@@ -911,7 +1122,9 @@ async function refreshHealth(): Promise<void> {
             "Place paddleocr_v4_det.onnx and paddleocr_v4_rec.onnx in models/ to scan image-only PDFs.";
         }
       }
+      return true;
     }
+    return false;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     applyEngineStateUi({
@@ -922,6 +1135,7 @@ async function refreshHealth(): Promise<void> {
     });
     out.textContent = msg;
     logEvent("ERROR", "host_health_failed", msg);
+    return false;
   }
 }
 
@@ -942,20 +1156,18 @@ async function syncBackgroundLogs(): Promise<void> {
   }
 }
 
-function escapeHtml(input: string): string {
-  return input
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
-
 export function wireUi(): void {
   const root = document.getElementById("host-status-pill");
   if (root && wiredRoot === root) {
     return;
   }
   wiredRoot = root;
+  activeSessionId = DEFAULT_SESSION_ID;
+  knownSessions = [];
+  sharedCheckpoints = [];
+  sharedCheckpointId = null;
+  sharedCheckpointMeta = "No checkpoint captured in this matter yet.";
+  sharedHandoffOutput = "";
   tabStore = new TabContextStore();
   structuredLogger = new StructuredLogger(200);
   logScopeFilter = "tab";
@@ -974,6 +1186,98 @@ export function wireUi(): void {
   if (versionBadge) {
     versionBadge.textContent = `LPS v${getExtensionVersion()}`;
   }
+
+  // Matter / Session switcher (isolates Vault namespaces across different clients/cases)
+  const switchSession = async (nextSessionId: string): Promise<void> => {
+    const clean = nextSessionId.trim();
+    if (!clean) return;
+    activeSessionId = clean;
+    sharedCheckpointId = null;
+    sharedCheckpoints = [];
+    sharedHandoffOutput = "";
+    sharedCheckpointMeta = "No checkpoint captured in this matter yet.";
+    tabStore.clearAll();
+    renderSessionSelector();
+    syncDomFromContext(getCurrentContext());
+    await refreshVault();
+    await refreshCheckpoints();
+    logEvent("INFO", "session_switched", `Switched active matter to ${activeSessionId}`);
+    showToast(`Active matter: ${activeSessionId}`);
+  };
+
+  document.getElementById("session-select")?.addEventListener("change", (e) => {
+    const selected = (e.target as HTMLSelectElement).value;
+    void switchSession(selected);
+  });
+
+  document.getElementById("new-session-btn")?.addEventListener("click", () => {
+    const name = window.prompt(
+      "Create a new isolated matter/case session (e.g. acme-merger-2026):"
+    );
+    if (!name) return;
+    const slug = name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    if (!slug) {
+      showToast("Matter name must contain letters or numbers", true);
+      return;
+    }
+    void switchSession(slug);
+  });
+
+  // Manual Paste-to-Restore (uses Rust deanonymize_text directly)
+  let lastPasteMasked = "";
+  const pasteRestoreBtn = document.getElementById("paste-restore-btn");
+  const pasteRestoreCopyBtn = document.getElementById(
+    "paste-restore-safe-copy-btn"
+  ) as HTMLButtonElement | null;
+  pasteRestoreBtn?.addEventListener("click", () => {
+    const inputEl = document.getElementById("paste-restore-input") as HTMLTextAreaElement | null;
+    const outputEl = document.getElementById("paste-restore-output");
+    const statusEl = document.getElementById("paste-restore-status");
+    const text = inputEl?.value ?? "";
+    if (!text.trim()) {
+      showToast("Paste masked AI output first");
+      return;
+    }
+    void sendNative({ action: "deanonymize_text", params: { text } })
+      .then((resp) => {
+        if (resp.data?.type !== "deanonymized") return;
+        lastPasteMasked = text;
+        const res = resp.data.value;
+        if (outputEl) {
+          outputEl.textContent = res.restored_text;
+          outputEl.classList.remove("hidden");
+        }
+        if (pasteRestoreCopyBtn) {
+          pasteRestoreCopyBtn.disabled = false;
+        }
+        const unresolved = res.unresolved_tokens ?? [];
+        if (statusEl) {
+          statusEl.textContent = `${res.replacements_made} restored${
+            res.fuzzy_matches > 0 ? ` (${res.fuzzy_matches} fuzzy)` : ""
+          }${unresolved.length > 0 ? ` • Unmapped: ${unresolved.join(", ")}` : ""}`;
+        }
+        showToast(
+          unresolved.length > 0
+            ? `Restored ${res.replacements_made}; ${unresolved.length} unmapped token(s)`
+            : `Restored ${res.replacements_made} placeholder(s) locally`,
+          unresolved.length > 0
+        );
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+  });
+  pasteRestoreCopyBtn?.addEventListener("click", () => {
+    if (!lastPasteMasked) return;
+    void sendNative({
+      action: "safe_copy",
+      params: { text: lastPasteMasked, deanonymize: true },
+    })
+      .then(() => showToast("Cloud-Safe Copied restored text (History excluded)"))
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
+  });
 
   // Tabs
   document.querySelectorAll<HTMLButtonElement>(".tab-btn").forEach((btn) => {
@@ -1068,14 +1372,24 @@ export function wireUi(): void {
       .catch((err) => failProgress(err instanceof Error ? err.message : String(err)));
   });
 
-  // Explicit Sanitize Chat Box
+  // Explicit Sanitize Chat Box (pins target tab so switching tabs mid-scan never writes to wrong tab)
   byId<HTMLButtonElement>("sanitize-chatbox-btn").addEventListener("click", () => {
-    const ctx = getCurrentContext();
-    const targetTabId = ctx.tabId;
-    void sendToActiveTab<{ ok: boolean; text?: string; provider?: string }>({
-      type: "lps:read_composer",
-    })
-      .then(async (res) => {
+    void (async () => {
+      try {
+        const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+        const targetTab = tabs[0];
+        if (!targetTab || targetTab.id === undefined) {
+          throw new Error("No active browser tab found.");
+        }
+        const pinnedTabId = targetTab.id;
+        const pinnedTabUrl = targetTab.url;
+        const ctx = tabStore.getOrCreate(pinnedTabId, pinnedTabUrl ?? "");
+
+        const res = await sendToTab<{ ok: boolean; text?: string; provider?: string }>(
+          pinnedTabId,
+          pinnedTabUrl,
+          { type: "lps:read_composer" }
+        );
         const composerText = res.text ?? "";
         if (!composerText.trim()) {
           showToast("Chat box is empty");
@@ -1088,17 +1402,26 @@ export function wireUi(): void {
           params: { text: composerText, include_ai_token_note: includeNote },
         });
         if (maskedResp.data?.type === "anonymized") {
-          applyAnonymizeResult(maskedResp.data.value, targetTabId);
-          await sendToActiveTab({
-            type: "lps:insert_safe_text",
-            text: maskedResp.data.value.masked_text,
-          });
+          applyAnonymizeResult(maskedResp.data.value, pinnedTabId);
+          const insertRes = await sendToTab<{ ok?: boolean; error?: string }>(
+            pinnedTabId,
+            pinnedTabUrl,
+            {
+              type: "lps:insert_safe_text",
+              text: maskedResp.data.value.masked_text,
+            }
+          );
+          if (insertRes && insertRes.ok === false) {
+            throw new Error(insertRes.error ?? "Could not write sanitized text back into chat box.");
+          }
           await refreshVault();
-          logEvent("INFO", "sanitize_chatbox_ok", `Sanitized ${ctx.profile.label} chat box in place`);
+          logEvent("INFO", "sanitize_chatbox_ok", `Sanitized ${ctx.profile.label} chat box in place`, undefined, pinnedTabId);
           showToast(`Sanitized ${ctx.profile.label} chat box in place (not auto-sent)`);
         }
-      })
-      .catch((err) => failProgress(err instanceof Error ? err.message : String(err)));
+      } catch (err) {
+        failProgress(err instanceof Error ? err.message : String(err));
+      }
+    })();
   });
 
   // Explicit Insert Safe Text (combines optional user instruction + masked document)
@@ -1154,7 +1477,17 @@ export function wireUi(): void {
       .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
   });
 
-  // Port & Restore: Capture Thread (per tab)
+  // Port & Restore: Capture Thread (stored at active matter/session level for cross-LLM handoff)
+  document.getElementById("checkpoint-select")?.addEventListener("change", (e) => {
+    const selectedId = (e.target as HTMLSelectElement).value;
+    sharedCheckpointId = selectedId || null;
+    const found = sharedCheckpoints.find((c) => c.checkpoint_id === sharedCheckpointId);
+    if (found) {
+      sharedCheckpointMeta = `Selected ${found.provider.toUpperCase()} checkpoint (${found.turn_count} turns, ${found.rescan_redactions} redactions)`;
+      byId<HTMLParagraphElement>("checkpoint-meta").textContent = sharedCheckpointMeta;
+    }
+  });
+
   byId<HTMLButtonElement>("capture-thread-btn").addEventListener("click", () => {
     const ctx = getCurrentContext();
     void sendToActiveTab<{
@@ -1174,13 +1507,13 @@ export function wireUi(): void {
         });
         if (resp.data?.type === "thread_captured") {
           const dto = resp.data.value;
+          sharedCheckpointId = dto.checkpoint_id;
           ctx.latestCheckpointId = dto.checkpoint_id;
-          ctx.checkpointMeta = `Checkpoint saved (${dto.turn_count} turns, ${dto.rescan_redactions} firewall redactions)`;
-          if (tabStore.getActiveTabId() === ctx.tabId) {
-            byId<HTMLParagraphElement>("checkpoint-meta").textContent = ctx.checkpointMeta;
-          }
-          logEvent("INFO", "thread_captured", ctx.checkpointMeta);
-          showToast("Encrypted thread checkpoint saved");
+          sharedCheckpointMeta = `Checkpoint saved from ${dto.provider.toUpperCase()} (${dto.turn_count} turns, ${dto.rescan_redactions} firewall redactions)`;
+          byId<HTMLParagraphElement>("checkpoint-meta").textContent = sharedCheckpointMeta;
+          await refreshCheckpoints();
+          logEvent("INFO", "thread_captured", sharedCheckpointMeta);
+          showToast("Encrypted thread checkpoint saved — switch to any AI tab to insert brief");
         }
       })
       .catch((err) => {
@@ -1191,23 +1524,41 @@ export function wireUi(): void {
   });
 
   byId<HTMLButtonElement>("generate-handoff-btn").addEventListener("click", () => {
-    const ctx = getCurrentContext();
-    if (!ctx.latestCheckpointId) {
+    const selectedId =
+      sharedCheckpointId ??
+      (document.getElementById("checkpoint-select") as HTMLSelectElement | null)?.value ??
+      "";
+    if (!selectedId) {
       showToast("Capture a thread first");
       return;
     }
     const mode = byId<HTMLSelectElement>("handoff-mode-select").value as HandoffMode;
+    const templateEl = document.getElementById(
+      "handoff-template-select"
+    ) as HTMLSelectElement | null;
+    const taskTemplate = (templateEl?.value ?? "continue") as
+      | "continue"
+      | "critique"
+      | "verify"
+      | "synthesize";
     void sendNative({
       action: "thread_handoff",
-      params: { checkpoint_id: ctx.latestCheckpointId, mode },
+      params: {
+        checkpoint_id: selectedId,
+        mode,
+        task_template: taskTemplate,
+      },
     })
       .then((resp) => {
         if (resp.data?.type === "thread_handoff_brief") {
-          ctx.handoffOutput = resp.data.value.brief;
-          if (tabStore.getActiveTabId() === ctx.tabId) {
-            byId<HTMLTextAreaElement>("handoff-output").value = ctx.handoffOutput;
-          }
-          logEvent("INFO", "handoff_generated", `Generated ${mode} brief (${resp.data.value.turn_count} turns)`);
+          sharedHandoffOutput = resp.data.value.brief;
+          getCurrentContext().handoffOutput = sharedHandoffOutput;
+          byId<HTMLTextAreaElement>("handoff-output").value = sharedHandoffOutput;
+          logEvent(
+            "INFO",
+            "handoff_generated",
+            `Generated ${mode} (${taskTemplate}) brief (${resp.data.value.turn_count} turns)`
+          );
           showToast(`Generated ${mode} handoff brief (${resp.data.value.turn_count} turns)`);
         }
       })
@@ -1218,8 +1569,18 @@ export function wireUi(): void {
     const ctx = getCurrentContext();
     const brief = byId<HTMLTextAreaElement>("handoff-output").value;
     if (!brief) return;
-    void sendToActiveTab({ type: "lps:insert_safe_text", text: brief })
-      .then(() => showToast(`Inserted masked handoff brief into ${ctx.profile.label}`))
+    void sendToActiveTab<{ ok?: boolean; error?: string }>({
+      type: "lps:insert_safe_text",
+      text: brief,
+    })
+      .then((res) => {
+        if (res && res.ok === false) {
+          throw new Error(
+            res.error ?? `Could not find ${ctx.profile.label} chat composer.`
+          );
+        }
+        showToast(`Inserted masked handoff brief into ${ctx.profile.label} (not auto-sent)`);
+      })
       .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
   });
 
@@ -1227,8 +1588,11 @@ export function wireUi(): void {
     const brief = byId<HTMLTextAreaElement>("handoff-output").value;
     if (!brief) return;
     void navigator.clipboard
-      .writeText(brief)
-      .then(() => showToast("Copied masked handoff brief"));
+      ?.writeText(brief)
+      .then(() => showToast("Copied masked handoff brief"))
+      .catch((err) =>
+        showToast(err instanceof Error ? err.message : "Clipboard copy failed", true)
+      );
   });
 
   // Vault controls
@@ -1245,13 +1609,15 @@ export function wireUi(): void {
     const entityType = byId<HTMLSelectElement>("custom-term-type").value;
     if (!term) return;
     void sendNative({
-      action: "vault_upsert",
-      params: { token: null, entity_type: entityType, plaintext: term },
-    }).then(() => {
-      byId<HTMLInputElement>("custom-term-input").value = "";
-      showToast(`Added ${term} to encrypted Vault`);
-      return refreshVault();
-    });
+      action: "custom_term_add",
+      params: { term, entity_type: entityType },
+    })
+      .then(() => {
+        byId<HTMLInputElement>("custom-term-input").value = "";
+        showToast(`Added "${term}" (${entityType}) to protected terms`);
+        return refreshVault();
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
   });
 
   // Structured log controls
@@ -1316,6 +1682,7 @@ export function wireUi(): void {
     const report = {
       timestamp: new Date().toISOString(),
       extension_version: getExtensionVersion(),
+      active_session: activeSessionId,
       tracked_tabs: tabStore.listTabIds(),
       host: lastHealthReport ?? { status: "offline" },
       active_tab: {
@@ -1342,7 +1709,10 @@ export function wireUi(): void {
     const fullReport = `${diagText}\n\n--- Structured Logs ---\n${logJson}`;
     void navigator.clipboard
       ?.writeText(fullReport)
-      .then(() => showToast("Copied diagnostics + structured logs to clipboard"));
+      .then(() => showToast("Copied diagnostics + structured logs to clipboard"))
+      .catch((err) =>
+        showToast(err instanceof Error ? err.message : "Clipboard copy failed", true)
+      );
   });
 
   document.getElementById("engine-toggle-btn")?.addEventListener("click", () => {
@@ -1350,9 +1720,15 @@ export function wireUi(): void {
     if (isStoppedOrErr) {
       logEvent("INFO", "engine_start_click", "User clicked Start Engine");
       void sendEngineControl("lps:engine_start").then(async () => {
-        await refreshHealth();
-        await refreshVault();
-        showToast("Local privacy engine started");
+        const ok = await refreshHealth();
+        if (ok) {
+          await refreshSessions();
+          await refreshVault();
+          await refreshCheckpoints();
+          showToast("Local privacy engine started");
+        } else {
+          showToast("Engine failed to start — check Diagnostics", true);
+        }
       });
     } else {
       logEvent("INFO", "engine_stop_click", "User clicked Stop Engine");
@@ -1365,9 +1741,15 @@ export function wireUi(): void {
   document.getElementById("restart-engine-btn")?.addEventListener("click", () => {
     logEvent("INFO", "engine_restart_click", "User clicked Restart Engine");
     void sendEngineControl("lps:engine_restart").then(async () => {
-      await refreshHealth();
-      await refreshVault();
-      showToast("Local privacy engine restarted");
+      const ok = await refreshHealth();
+      if (ok) {
+        await refreshSessions();
+        await refreshVault();
+        await refreshCheckpoints();
+        showToast("Local privacy engine restarted");
+      } else {
+        showToast("Engine failed to restart — check Diagnostics", true);
+      }
     });
   });
 
@@ -1376,19 +1758,31 @@ export function wireUi(): void {
   });
 
   byId<HTMLButtonElement>("reset-case-btn").addEventListener("click", () => {
-    if (!window.confirm("Delete all Vault mappings and checkpoints for this case session?")) {
+    if (
+      !window.confirm(
+        `Delete all Vault mappings, custom terms, allowlist entries, and checkpoints for "${activeSessionId}"?`
+      )
+    ) {
       return;
     }
     void sendNative({
       action: "session_delete",
-      params: { target_session_id: SESSION_ID },
-    }).then(() => {
-      tabStore.clearAll();
-      syncDomFromContext(getCurrentContext());
-      void refreshVault();
-      logEvent("INFO", "session_reset", "Case session wiped from SQLCipher vault");
-      showToast("Case session wiped from SQLCipher vault");
-    });
+      params: { target_session_id: activeSessionId },
+    })
+      .then(() => {
+        sharedCheckpointId = null;
+        sharedCheckpoints = [];
+        sharedHandoffOutput = "";
+        sharedCheckpointMeta = "No checkpoint captured in this matter yet.";
+        tabStore.clearAll();
+        syncDomFromContext(getCurrentContext());
+        renderCheckpointSelector();
+        void refreshSessions();
+        void refreshVault();
+        logEvent("INFO", "session_reset", `Case session "${activeSessionId}" wiped from SQLCipher vault`);
+        showToast(`Case session "${activeSessionId}" wiped from SQLCipher vault`);
+      })
+      .catch((err) => showToast(err instanceof Error ? err.message : String(err), true));
   });
 
   // Listen to background & content script push events with strict per-tab isolation

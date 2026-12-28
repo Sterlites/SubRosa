@@ -732,7 +732,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "legal-privacy-shield-core"
-version = "5.0.0"
+version = "5.3.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",

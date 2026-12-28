@@ -97,15 +97,20 @@ impl HostService {
         let session_id = req.session_id;
 
         match req.payload {
-            RequestPayload::Health => Ok(ResponsePayload::Health(HealthPayload {
-                status: "ok".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                uptime_secs: self.started_at.elapsed().as_secs(),
-                ner_backend: self.pipeline.ner_backend_name().to_string(),
-                ocr_backend: self.pdf.ocr_backend_name().to_string(),
-                vault_encrypted: true,
-                os_platform: std::env::consts::OS.to_string(),
-            })),
+            RequestPayload::Health => {
+                let ner_backend = self.pipeline.ner_backend_name();
+                Ok(ResponsePayload::Health(HealthPayload {
+                    status: "ok".to_string(),
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    protocol_version: "1".to_string(),
+                    uptime_secs: self.started_at.elapsed().as_secs(),
+                    ner_backend: ner_backend.to_string(),
+                    ner_is_fallback: ner_backend == "gliner_heuristic_fallback",
+                    ocr_backend: self.pdf.ocr_backend_name().to_string(),
+                    vault_encrypted: true,
+                    os_platform: std::env::consts::OS.to_string(),
+                }))
+            }
 
             RequestPayload::AnonymizeText {
                 text,
@@ -282,10 +287,45 @@ impl HostService {
 
             RequestPayload::SessionDelete { target_session_id } => {
                 let removed = self.vault.delete_session(&target_session_id)?;
+                self.pdf.clear_cache();
                 Ok(ResponsePayload::SessionDeleted {
                     session_id: target_session_id,
                     removed_mappings: removed,
                 })
+            }
+
+            RequestPayload::SessionList => {
+                let sessions = self.vault.list_sessions()?;
+                Ok(ResponsePayload::Sessions { sessions })
+            }
+
+            RequestPayload::CustomTermAdd { term, entity_type } => {
+                self.vault
+                    .upsert_custom_term(&session_id, &term, &entity_type)?;
+                let custom_terms = self
+                    .vault
+                    .list_custom_terms(&session_id)?
+                    .into_iter()
+                    .map(|(t, _)| t)
+                    .collect();
+                Ok(ResponsePayload::CustomTermUpdated { custom_terms })
+            }
+
+            RequestPayload::CustomTermDelete { term } => {
+                self.vault.delete_custom_term(&session_id, &term)?;
+                let custom_terms = self
+                    .vault
+                    .list_custom_terms(&session_id)?
+                    .into_iter()
+                    .map(|(t, _)| t)
+                    .collect();
+                Ok(ResponsePayload::CustomTermUpdated { custom_terms })
+            }
+
+            RequestPayload::AllowlistRemove { value } => {
+                self.vault.remove_allowlist(&session_id, &value)?;
+                let allowlisted = self.vault.list_allowlisted(&session_id)?;
+                Ok(ResponsePayload::AllowlistUpdated { allowlisted })
             }
 
             RequestPayload::ThreadCapture {
@@ -293,10 +333,14 @@ impl HostService {
                 title,
                 turns,
             } => {
-                // Firewall re-scan every turn before storing checkpoint so zero plaintext PII
-                // can ever leak across LLM providers.
+                // Firewall re-scan the title AND every turn before storing checkpoint so zero
+                // plaintext PII can ever leak across LLM providers.
+                let title_res =
+                    self.pipeline
+                        .anonymize_text(&self.vault, &session_id, &title, false)?;
+                let mut total_redactions = title_res.entities.len();
+
                 let mut sanitized_turns = Vec::with_capacity(turns.len());
-                let mut total_redactions = 0usize;
                 for turn in turns {
                     let res = self.pipeline.anonymize_text(
                         &self.vault,
@@ -314,16 +358,22 @@ impl HostService {
                 let checkpoint = self.vault.save_thread_checkpoint(
                     &session_id,
                     &provider,
-                    &title,
+                    &title_res.masked_text,
                     &sanitized_turns,
                     total_redactions,
                 )?;
                 Ok(ResponsePayload::ThreadCaptured(checkpoint))
             }
 
+            RequestPayload::ThreadList => {
+                let checkpoints = self.vault.list_thread_checkpoints(&session_id)?;
+                Ok(ResponsePayload::ThreadCheckpoints { checkpoints })
+            }
+
             RequestPayload::ThreadHandoff {
                 checkpoint_id,
                 mode,
+                task_template,
             } => {
                 let checkpoint = self
                     .vault
@@ -333,12 +383,15 @@ impl HostService {
                     })?;
 
                 let selected_turns = select_handoff_turns(&checkpoint.turns, mode);
+                let vault_entries = self.vault.list_mappings(&session_id, None)?;
                 let brief = format_handoff_brief(
                     &checkpoint.provider,
                     &checkpoint.title,
                     mode,
+                    task_template.as_deref(),
                     &selected_turns,
                     checkpoint.turns.len(),
+                    &vault_entries,
                 );
 
                 Ok(ResponsePayload::ThreadHandoffBrief {
@@ -376,12 +429,28 @@ fn format_handoff_brief(
     provider: &str,
     title: &str,
     mode: HandoffMode,
+    task_template: Option<&str>,
     selected: &[ThreadTurn],
     total_turns: usize,
+    vault_entries: &[crate::ipc::protocol::VaultEntryDto],
 ) -> String {
     let mode_label = match mode {
         HandoffMode::Full => "Full",
         HandoffMode::Compact => "Compact (First 2 + Last 6 Turns)",
+    };
+    let task_instruction = match task_template.unwrap_or("continue") {
+        "critique" => {
+            "Task: Critically review the analysis below, identify weak assumptions, missing risks, or legal/logical errors, and propose stronger arguments."
+        }
+        "verify" => {
+            "Task: Independently verify the factual consistency, timelines, citations, and obligations discussed below, flagging contradictions or gaps."
+        }
+        "synthesize" => {
+            "Task: Synthesize the key facts, open questions, risks, and concrete next steps into a crisp executive brief with actionable deadlines."
+        }
+        _ => {
+            "Task: Continue the reasoning from the conversation below seamlessly while preserving all placeholder tokens verbatim."
+        }
     };
 
     let mut out = String::new();
@@ -395,8 +464,26 @@ fn format_handoff_brief(
         selected.len()
     ));
     out.push_str(
-        "Instruction: All sensitive identifiers are masked with deterministic [[LABEL_N]] tokens. Preserve these tokens verbatim.\n\n",
+        "Instruction: All sensitive identifiers are masked with deterministic [[LABEL_N]] tokens. Preserve these exact tokens verbatim in your response.\n",
     );
+    out.push_str(task_instruction);
+    out.push('\n');
+
+    // Include a zero-plaintext, type-only token legend for tokens referenced in the selected turns.
+    let combined_text: String = selected
+        .iter()
+        .map(|t| t.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let legend_items: Vec<String> = vault_entries
+        .iter()
+        .filter(|e| combined_text.contains(&e.token))
+        .map(|e| format!("{} ({})", e.token, e.entity_type))
+        .collect();
+    if !legend_items.is_empty() {
+        out.push_str(&format!("Active Tokens: {}\n", legend_items.join(", ")));
+    }
+    out.push('\n');
 
     let omitted = total_turns.saturating_sub(selected.len());
     for (idx, turn) in selected.iter().enumerate() {
@@ -415,8 +502,8 @@ fn format_handoff_brief(
     out.trim_end().to_string()
 }
 
-/// Run the persistent Chrome Native Messaging loop over `reader` (stdin) and `writer` (stdout).
-/// Zero TCP ports are opened.
+/// Run the synchronous Chrome Native Messaging loop over `reader` (stdin) and `writer` (stdout).
+/// Kept deterministic for unit/integration tests. Zero TCP ports are opened.
 pub fn run_native_messaging_loop<R: Read, W: Write>(
     service: &HostService,
     reader: &mut R,
@@ -441,5 +528,39 @@ pub fn run_native_messaging_loop<R: Read, W: Write>(
         write_message_frame(writer, &HostMessage::Response(response))?;
     }
 
+    Ok(())
+}
+
+/// Run the production concurrent Chrome Native Messaging loop so fast requests
+/// (`health`, `vault_list`, `deanonymize_text`, `safe_copy`) stay responsive while
+/// long-running PDF OCR executes on a background thread.
+pub fn run_concurrent_native_messaging_loop<R: Read, W: Write + Send + 'static>(
+    service: Arc<HostService>,
+    reader: &mut R,
+    writer: W,
+) -> CoreResult<()> {
+    let writer = Arc::new(std::sync::Mutex::new(writer));
+    let mut reassembler = ChunkReassembler::new();
+    let mut handles = Vec::new();
+
+    while let Some(request) = read_message_frame::<R, RequestEnvelope>(reader, &mut reassembler)? {
+        let svc = Arc::clone(&service);
+        let out = Arc::clone(&writer);
+        handles.push(std::thread::spawn(move || {
+            let response = svc.handle_request(request, |event| {
+                if let Ok(mut guard) = out.lock() {
+                    let _ = write_message_frame(&mut *guard, &HostMessage::Stream(event));
+                }
+            });
+            if let Ok(mut guard) = out.lock() {
+                let _ = write_message_frame(&mut *guard, &HostMessage::Response(response));
+            }
+        }));
+        handles.retain(|h| !h.is_finished());
+    }
+
+    for handle in handles {
+        let _ = handle.join();
+    }
     Ok(())
 }

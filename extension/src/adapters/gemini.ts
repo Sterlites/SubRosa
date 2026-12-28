@@ -1,5 +1,7 @@
 import type { ThreadTurn } from "../shared/types.js";
 import {
+  deduplicateNestedNodes,
+  extractStructuredText,
   readFromComposerElement,
   writeIntoComposerElement,
   type ObservedAssistantMessage,
@@ -14,14 +16,18 @@ export class GeminiAdapter implements SiteAdapter {
   }
 
   readAssistantMessages(doc: Document): ObservedAssistantMessage[] {
-    const nodes = doc.querySelectorAll<HTMLElement>(
+    const rawNodes = doc.querySelectorAll<HTMLElement>(
       "model-response .markdown, [data-test-id='model-response'], .model-response-text"
     );
+    const nodes = deduplicateNestedNodes(rawNodes);
     const results: ObservedAssistantMessage[] = [];
     nodes.forEach((node, idx) => {
-      const text = (node.textContent ?? "").trim();
+      const text = extractStructuredText(node);
       if (text.length > 0) {
-        const id = node.getAttribute("data-message-id") ?? `gemini-msg-${idx}`;
+        const id =
+          node.getAttribute("data-message-id") ??
+          node.closest("[data-message-id]")?.getAttribute("data-message-id") ??
+          `gemini-msg-${idx}`;
         results.push({ messageId: id, maskedText: text });
       }
     });
@@ -29,17 +35,22 @@ export class GeminiAdapter implements SiteAdapter {
   }
 
   readConversationTurns(doc: Document): ThreadTurn[] {
-    const nodes = doc.querySelectorAll<HTMLElement>(
+    const rawNodes = doc.querySelectorAll<HTMLElement>(
       "user-query, [data-test-id='user-query'], model-response, [data-test-id='model-response']"
     );
+    const nodes = deduplicateNestedNodes(rawNodes);
     const turns: ThreadTurn[] = [];
     nodes.forEach((node) => {
-      const content = (node.textContent ?? "").trim();
+      const content = extractStructuredText(node);
       if (!content) return;
       const tag = node.tagName.toLowerCase();
       const testId = node.getAttribute("data-test-id") ?? "";
       const role =
-        tag === "user-query" || testId === "user-query" ? "user" : "assistant";
+        tag === "user-query" ||
+        testId === "user-query" ||
+        node.closest("user-query, [data-test-id='user-query']") !== null
+          ? "user"
+          : "assistant";
       turns.push({ role, content });
     });
     return turns;

@@ -8,7 +8,6 @@
     "nativeMessaging",
     "sidePanel",
     "storage",
-    "activeTab",
     "tabs",
     "scripting"
   ],

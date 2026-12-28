@@ -75,6 +75,26 @@ export type RequestPayload =
         target_session_id: string;
       };
     }
+  | { action: "session_list" }
+  | {
+      action: "custom_term_add";
+      params: {
+        term: string;
+        entity_type: string;
+      };
+    }
+  | {
+      action: "custom_term_delete";
+      params: {
+        term: string;
+      };
+    }
+  | {
+      action: "allowlist_remove";
+      params: {
+        value: string;
+      };
+    }
   | {
       action: "thread_capture";
       params: {
@@ -83,11 +103,13 @@ export type RequestPayload =
         turns: ThreadTurn[];
       };
     }
+  | { action: "thread_list" }
   | {
       action: "thread_handoff";
       params: {
         checkpoint_id: string;
         mode: HandoffMode;
+        task_template?: "continue" | "critique" | "verify" | "synthesize";
       };
     };
 
@@ -136,6 +158,7 @@ export interface DeanonymizeResult {
   restored_text: string;
   replacements_made: number;
   fuzzy_matches: number;
+  unresolved_tokens?: string[];
 }
 
 export interface VaultEntryDto {
@@ -146,11 +169,19 @@ export interface VaultEntryDto {
   usage_count: number;
 }
 
+export interface SessionSummaryDto {
+  session_id: string;
+  mapping_count: number;
+  checkpoint_count: number;
+}
+
 export interface HealthPayload {
   status: string;
   version: string;
+  protocol_version?: string;
   uptime_secs: number;
   ner_backend: string;
+  ner_is_fallback?: boolean;
   ocr_backend: string;
   vault_encrypted: boolean;
   os_platform: string;
@@ -191,7 +222,23 @@ export type ResponsePayload =
       type: "session_deleted";
       value: { session_id: string; removed_mappings: number };
     }
+  | {
+      type: "sessions";
+      value: { sessions: SessionSummaryDto[] };
+    }
+  | {
+      type: "custom_term_updated";
+      value: { custom_terms: string[] };
+    }
+  | {
+      type: "allowlist_updated";
+      value: { allowlisted: string[] };
+    }
   | { type: "thread_captured"; value: ThreadCheckpointDto }
+  | {
+      type: "thread_checkpoints";
+      value: { checkpoints: ThreadCheckpointDto[] };
+    }
   | {
       type: "thread_handoff_brief";
       value: {

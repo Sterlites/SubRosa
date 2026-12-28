@@ -255,7 +255,7 @@ fn thread_capture_rescans_and_compact_handoff_selects_first_2_plus_last_6_turns(
             session_id: "sess-thread".to_string(),
             payload: RequestPayload::ThreadCapture {
                 provider: "gemini".to_string(),
-                title: "Arbitration Brief".to_string(),
+                title: "Arbitration Brief for Mr. Rajesh Sharma".to_string(),
                 turns,
             },
         },
@@ -264,7 +264,12 @@ fn thread_capture_rescans_and_compact_handoff_selects_first_2_plus_last_6_turns(
     assert!(cap_resp.ok);
     let checkpoint_id = match cap_resp.data.expect("cap data") {
         ResponsePayload::ThreadCaptured(dto) => {
-            assert!(dto.rescan_redactions >= 2);
+            assert!(dto.rescan_redactions >= 3);
+            assert!(
+                !dto.title.contains("Rajesh Sharma"),
+                "Title PII leaked in checkpoint: {}",
+                dto.title
+            );
             dto.checkpoint_id
         }
         other => panic!("unexpected response: {other:?}"),
@@ -277,6 +282,7 @@ fn thread_capture_rescans_and_compact_handoff_selects_first_2_plus_last_6_turns(
             payload: RequestPayload::ThreadHandoff {
                 checkpoint_id,
                 mode: HandoffMode::Compact,
+                task_template: Some("critique".to_string()),
             },
         },
         |_| {},
@@ -290,6 +296,8 @@ fn thread_capture_rescans_and_compact_handoff_selects_first_2_plus_last_6_turns(
             assert!(!brief.contains("ABCDE1234F"));
             assert!(!brief.contains("Rajesh Sharma"));
             assert!(brief.contains("4 intermediate turns omitted"));
+            assert!(brief.contains("Critically review"));
+            assert!(brief.contains("Active Tokens:"));
         }
         other => panic!("unexpected response: {other:?}"),
     }

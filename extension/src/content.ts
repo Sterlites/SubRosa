@@ -25,6 +25,7 @@ export interface ContentControllerDeps {
  */
 export class ContentController {
   private observer: MutationObserver | null = null;
+  private scanTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly lastSeenText = new Map<string, string>();
   private dragHandler: ((e: DragEvent) => void) | null = null;
   private dropHandler: ((e: DragEvent) => void) | null = null;
@@ -45,10 +46,20 @@ export class ContentController {
     this.deps.onLog?.(entry);
   }
 
+  private scheduleScan(): void {
+    if (this.scanTimer !== null) {
+      return;
+    }
+    this.scanTimer = setTimeout(() => {
+      this.scanTimer = null;
+      this.scanAssistantMessages();
+    }, 120);
+  }
+
   start(): void {
     this.scanAssistantMessages();
     this.observer = new MutationObserver(() => {
-      this.scanAssistantMessages();
+      this.scheduleScan();
     });
     if (this.deps.doc.body) {
       this.observer.observe(this.deps.doc.body, {
@@ -66,6 +77,10 @@ export class ContentController {
   }
 
   stop(): void {
+    if (this.scanTimer !== null) {
+      clearTimeout(this.scanTimer);
+      this.scanTimer = null;
+    }
     if (this.observer) {
       this.observer.disconnect();
       this.observer = null;
@@ -157,8 +172,8 @@ export class ContentController {
   }
 
   /**
-   * Capture-phase drag-and-drop isolation: intercepts PDF/TXT drops before host page scripts
-   * can receive the file, forwarding bytes to the isolated sidePanel for local masking.
+   * Capture-phase drag-and-drop isolation: intercepts file drops before host page scripts
+   * can receive unredacted documents, forwarding PDF/TXT bytes to the isolated sidePanel.
    */
   private attachDragDropShield(): void {
     this.dragHandler = (e: DragEvent) => {
@@ -180,7 +195,17 @@ export class ContentController {
           file.name.toLowerCase().endsWith(".pdf") ||
           file.name.toLowerCase().endsWith(".txt")
       );
-      if (supported.length === 0) return;
+      if (supported.length === 0) {
+        // Block unredacted unsupported file uploads so raw DOCX/CSV/images never leak silently.
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        showNonPiiToast(
+          this.deps.doc,
+          "Legal Privacy Shield blocked this file drop. Convert to PDF/TXT and drop it in the Side Panel."
+        );
+        this.emitLog("WARN", "drop_blocked_unsupported", "Blocked unsupported file drop to prevent PII leak");
+        return;
+      }
 
       // Block host LLM page from seeing any unredacted dropped files.
       e.preventDefault();
@@ -223,6 +248,26 @@ export class ContentController {
     this.deps.doc.addEventListener("dragover", this.dragHandler, true);
     this.deps.doc.addEventListener("drop", this.dropHandler, true);
   }
+}
+
+/**
+ * Show a strictly non-PII status banner in the host tab when a drop is blocked or the
+ * side panel is closed. Never renders document contents or entity plaintext.
+ */
+function showNonPiiToast(doc: Document, message: string): void {
+  if (!doc.body) return;
+  const existing = doc.getElementById("lps-shield-toast");
+  if (existing) existing.remove();
+  const toast = doc.createElement("div");
+  toast.id = "lps-shield-toast";
+  toast.setAttribute("role", "status");
+  toast.textContent = message;
+  toast.style.cssText =
+    "position:fixed;bottom:20px;right:20px;z-index:2147483647;max-width:360px;padding:10px 14px;border-radius:8px;background:#161b22;color:#e6edf3;border:1px solid #c9a227;font:600 12px/1.4 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.45);";
+  doc.body.appendChild(toast);
+  setTimeout(() => {
+    toast.remove();
+  }, 4500);
 }
 
 function getExtensionVersion(): string {
@@ -270,6 +315,12 @@ function initContentScript(): void {
         const maybePromise = chrome.runtime.sendMessage(msg);
         if (maybePromise && typeof maybePromise.catch === "function") {
           maybePromise.catch((err: unknown) => {
+            if (msg.type === "lps:dropped_file" || msg.type === "lps:dropped_files") {
+              showNonPiiToast(
+                document,
+                "Open the Legal Privacy Shield side panel to sanitize the dropped file."
+              );
+            }
             console.warn("[LPS][WARN][content]", "sendMessage failed (sidepanel may be closed)", {
               type: msg.type,
               error: err instanceof Error ? err.message : String(err),
@@ -277,6 +328,12 @@ function initContentScript(): void {
           });
         }
       } catch (err) {
+        if (msg.type === "lps:dropped_file" || msg.type === "lps:dropped_files") {
+          showNonPiiToast(
+            document,
+            "Open the Legal Privacy Shield side panel to sanitize the dropped file."
+          );
+        }
         console.error("[LPS][ERROR][content]", "sendMessage threw synchronously", {
           type: msg.type,
           error: err instanceof Error ? err.message : String(err),

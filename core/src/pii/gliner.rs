@@ -9,16 +9,49 @@ use crate::error::{CoreError, CoreResult};
 use crate::paths::init_ort_environment;
 use crate::pii::patterns::DetectedSpan;
 
-/// Default entity labels targeted by GLiNER (`gliner_multi_pii-v1`).
+/// Default natural-language entity labels matching `urchade/gliner_multi_pii-v1` training format.
+/// Mapped to canonical vault entity types via [`map_gliner_label_to_entity_type`].
 pub const DEFAULT_PII_LABELS: &[&str] = &[
-    "PERSON",
-    "ORG",
-    "ADDRESS",
-    "LOCATION",
-    "BANK_ACCOUNT",
-    "PASSPORT",
-    "TAX_ID",
+    "person",
+    "organization",
+    "address",
+    "location",
+    "bank account number",
+    "passport number",
+    "tax identification number",
+    "phone number",
+    "credit card number",
+    "national id number",
 ];
+
+/// Map a GLiNER prompt label (or legacy uppercase label) to a canonical vault entity type.
+pub fn map_gliner_label_to_entity_type(label: &str) -> String {
+    match label.trim().to_lowercase().as_str() {
+        "person" => "PERSON",
+        "organization" | "org" | "company" | "company name" => "ORG",
+        "address" => "ADDRESS",
+        "location" => "LOCATION",
+        "bank account number" | "bank_account" | "account number" => "BANK_ACCOUNT",
+        "passport number" | "passport" | "passport_number" => "PASSPORT",
+        "tax identification number" | "tax_id" | "tax id" => "TAX_ID",
+        "phone number" | "mobile phone number" | "landline phone number" | "phone" => "PHONE",
+        "credit card number" | "credit_card" => "CREDIT_CARD",
+        "national id number" | "identity card number" | "national_id" => "NATIONAL_ID",
+        "date of birth" | "dob" => "DOB",
+        "email" | "email address" => "EMAIL",
+        "ip address" | "ip" => "IP",
+        "date" => "DATE",
+        other => {
+            let cleaned: String = other
+                .to_uppercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            return cleaned.trim_matches('_').to_string();
+        }
+    }
+    .to_string()
+}
 
 /// Maximum candidate entity width (in whitespace/punctuation-delimited words) evaluated by GLiNER.
 pub const GLINER_MAX_SPAN_WIDTH: usize = 12;
@@ -26,11 +59,27 @@ pub const GLINER_MAX_SPAN_WIDTH: usize = 12;
 /// Minimum sigmoid probability threshold for accepting a GLiNER ONNX entity span.
 pub const GLINER_CONFIDENCE_THRESHOLD: f32 = 0.50;
 
-/// Maximum input words per GLiNER ONNX forward pass to stay well within DeBERTa-v3's 512-token limit.
-const GLINER_MAX_WORDS: usize = 256;
+/// Default GLiNER sequence length matching `urchade/gliner_multi_pii-v1/gliner_config.json`.
+pub const GLINER_DEFAULT_MAX_SEQ_LEN: usize = 384;
 
 /// Hard DeBERTa-v3 subword sequence limit (including `[CLS]`, label prompt, and trailing `[SEP]`).
 pub const GLINER_MAX_SEQ_LEN: usize = 512;
+
+/// Overlap (in words) between consecutive GLiNER sub-windows so boundary entities are never missed.
+const GLINER_WINDOW_OVERLAP_WORDS: usize = 24;
+
+/// Subset of `gliner_config.json` loaded optionally alongside `tokenizer.json`.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct GlinerModelConfig {
+    #[serde(default)]
+    max_len: Option<usize>,
+    #[serde(default)]
+    max_width: Option<usize>,
+    #[serde(default)]
+    ent_token: Option<String>,
+    #[serde(default)]
+    sep_token: Option<String>,
+}
 
 /// Abstraction over NER backends so production ONNX GLiNER and deterministic test mocks
 /// share the exact same pipeline contract.
@@ -68,6 +117,8 @@ struct LoadedGliner {
     sep_id: i64,
     ent_id: i64,
     prompt_sep_id: i64,
+    max_seq_len: usize,
+    max_width: usize,
 }
 
 /// ONNX Runtime v2 (`ort`) INT8 GLiNER engine (`gliner_multi_pii-v1`) supporting CPU
@@ -82,8 +133,8 @@ pub struct OnnxGlinerEngine {
 impl OnnxGlinerEngine {
     /// Construct an ONNX GLiNER engine pointing to `model_path`.
     /// Requires both `gliner_multi_pii_int8.onnx` and a sibling `tokenizer.json` exported by
-    /// `scripts/export_models.py`. If either file or the ONNX Runtime shared library is absent,
-    /// degrades cleanly to the deterministic heuristic engine.
+    /// `scripts/export_models.py` (or downloaded by `scripts/download_models.ps1`). If either file
+    /// or the ONNX Runtime shared library is absent, degrades cleanly to the heuristic engine.
     pub fn try_load(model_path: &Path, use_directml: bool) -> Self {
         let tokenizer_path = model_path
             .parent()
@@ -118,6 +169,32 @@ impl OnnxGlinerEngine {
         let tokenizer = Tokenizer::from_file(tokenizer_path)
             .map_err(|e| CoreError::Pii(format!("Failed to load GLiNER tokenizer.json: {e}")))?;
 
+        let cfg = model_path
+            .parent()
+            .map(|p| p.join("gliner_config.json"))
+            .filter(|p| p.exists())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<GlinerModelConfig>(&raw).ok());
+
+        let max_seq_len = cfg
+            .as_ref()
+            .and_then(|c| c.max_len)
+            .unwrap_or(GLINER_DEFAULT_MAX_SEQ_LEN)
+            .clamp(64, GLINER_MAX_SEQ_LEN);
+        let max_width = cfg
+            .as_ref()
+            .and_then(|c| c.max_width)
+            .unwrap_or(GLINER_MAX_SPAN_WIDTH)
+            .clamp(1, 24);
+        let ent_token_name = cfg
+            .as_ref()
+            .and_then(|c| c.ent_token.as_deref())
+            .unwrap_or("<<ENT>>");
+        let sep_token_name = cfg
+            .as_ref()
+            .and_then(|c| c.sep_token.as_deref())
+            .unwrap_or("<<SEP>>");
+
         let model_dirs: Vec<&Path> = model_path.parent().into_iter().collect();
         let env = init_ort_environment("legal_privacy_shield_gliner", &model_dirs)
             .map_err(CoreError::Pii)?;
@@ -131,8 +208,9 @@ impl OnnxGlinerEngine {
 
         let cls_id = resolve_special_token_id(&tokenizer, &["[CLS]", "<s>"], 1);
         let sep_id = resolve_special_token_id(&tokenizer, &["[SEP]", "</s>"], 2);
-        let ent_id = resolve_special_token_id(&tokenizer, &["<<ENT>>"], cls_id);
-        let prompt_sep_id = resolve_special_token_id(&tokenizer, &["<<SEP>>"], sep_id);
+        let ent_id = resolve_special_token_id(&tokenizer, &[ent_token_name, "<<ENT>>"], cls_id);
+        let prompt_sep_id =
+            resolve_special_token_id(&tokenizer, &[sep_token_name, "<<SEP>>"], sep_id);
 
         Ok((
             LoadedGliner {
@@ -142,6 +220,8 @@ impl OnnxGlinerEngine {
                 sep_id,
                 ent_id,
                 prompt_sep_id,
+                max_seq_len,
+                max_width,
             },
             directml_active,
         ))
@@ -228,72 +308,89 @@ impl NerEngine for OnnxGlinerEngine {
             return Ok(spans);
         }
 
-        let capped_words = &words[..words.len().min(GLINER_MAX_WORDS)];
-        let encoded = encode_gliner_inputs(
-            &rt.tokenizer,
-            capped_words,
-            labels,
-            rt.cls_id,
-            rt.sep_id,
-            rt.ent_id,
-            rt.prompt_sep_id,
-            GLINER_MAX_SPAN_WIDTH,
-        )?;
+        // Slide overlapping subword-bounded windows across ALL words so nothing is silently dropped.
+        let mut start_idx = 0usize;
+        while start_idx < words.len() {
+            let window_words = &words[start_idx..];
+            let encoded = encode_gliner_inputs_with_limit(
+                &rt.tokenizer,
+                window_words,
+                labels,
+                rt.cls_id,
+                rt.sep_id,
+                rt.ent_id,
+                rt.prompt_sep_id,
+                rt.max_width,
+                rt.max_seq_len,
+            )?;
 
-        if encoded.num_words == 0 {
-            return Ok(spans);
+            if encoded.num_words == 0 {
+                // Single word exceeded budget; advance by 1 to avoid infinite loop.
+                start_idx += 1;
+                continue;
+            }
+
+            let num_spans = encoded.num_words * encoded.max_width;
+            let input_ids = Tensor::from_array(([1usize, encoded.seq_len], encoded.input_ids))
+                .map_err(|e| CoreError::Pii(format!("GLiNER input_ids tensor error: {e}")))?;
+            let attention_mask =
+                Tensor::from_array(([1usize, encoded.seq_len], encoded.attention_mask)).map_err(
+                    |e| CoreError::Pii(format!("GLiNER attention_mask tensor error: {e}")),
+                )?;
+            let words_mask = Tensor::from_array(([1usize, encoded.seq_len], encoded.words_mask))
+                .map_err(|e| CoreError::Pii(format!("GLiNER words_mask tensor error: {e}")))?;
+            let text_lengths = Tensor::from_array(([1usize, 1usize], encoded.text_lengths))
+                .map_err(|e| CoreError::Pii(format!("GLiNER text_lengths tensor error: {e}")))?;
+            let span_idx = Tensor::from_array(([1usize, num_spans, 2usize], encoded.span_idx))
+                .map_err(|e| CoreError::Pii(format!("GLiNER span_idx tensor error: {e}")))?;
+            let span_mask = Tensor::from_array(([1usize, num_spans], encoded.span_mask))
+                .map_err(|e| CoreError::Pii(format!("GLiNER span_mask tensor error: {e}")))?;
+
+            let outputs = rt
+                .session
+                .run(ort::inputs![
+                    "input_ids" => input_ids,
+                    "attention_mask" => attention_mask,
+                    "words_mask" => words_mask,
+                    "text_lengths" => text_lengths,
+                    "span_idx" => span_idx,
+                    "span_mask" => span_mask,
+                ])
+                .map_err(|e| CoreError::Pii(format!("GLiNER ONNX inference failed: {e}")))?;
+
+            let logits_val = if let Some(val) = outputs.get("logits") {
+                val
+            } else if outputs.len() > 0 {
+                &outputs[0]
+            } else {
+                return Err(CoreError::Pii(
+                    "GLiNER ONNX session returned no output tensors".into(),
+                ));
+            };
+            let (shape, logits) = logits_val
+                .try_extract_tensor::<f32>()
+                .map_err(|e| CoreError::Pii(format!("GLiNER logits extraction failed: {e}")))?;
+
+            let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
+            let onnx_spans = decode_gliner_logits(
+                text,
+                &window_words[..encoded.num_words],
+                labels,
+                logits,
+                &dims,
+                GLINER_CONFIDENCE_THRESHOLD,
+            )?;
+            spans.extend(onnx_spans);
+
+            if start_idx + encoded.num_words >= words.len() {
+                break;
+            }
+            let step = encoded
+                .num_words
+                .saturating_sub(GLINER_WINDOW_OVERLAP_WORDS)
+                .max(1);
+            start_idx += step;
         }
-
-        let num_spans = encoded.num_words * encoded.max_width;
-        let input_ids = Tensor::from_array(([1usize, encoded.seq_len], encoded.input_ids))
-            .map_err(|e| CoreError::Pii(format!("GLiNER input_ids tensor error: {e}")))?;
-        let attention_mask =
-            Tensor::from_array(([1usize, encoded.seq_len], encoded.attention_mask))
-                .map_err(|e| CoreError::Pii(format!("GLiNER attention_mask tensor error: {e}")))?;
-        let words_mask = Tensor::from_array(([1usize, encoded.seq_len], encoded.words_mask))
-            .map_err(|e| CoreError::Pii(format!("GLiNER words_mask tensor error: {e}")))?;
-        let text_lengths = Tensor::from_array(([1usize, 1usize], encoded.text_lengths))
-            .map_err(|e| CoreError::Pii(format!("GLiNER text_lengths tensor error: {e}")))?;
-        let span_idx = Tensor::from_array(([1usize, num_spans, 2usize], encoded.span_idx))
-            .map_err(|e| CoreError::Pii(format!("GLiNER span_idx tensor error: {e}")))?;
-        let span_mask = Tensor::from_array(([1usize, num_spans], encoded.span_mask))
-            .map_err(|e| CoreError::Pii(format!("GLiNER span_mask tensor error: {e}")))?;
-
-        let outputs = rt
-            .session
-            .run(ort::inputs![
-                "input_ids" => input_ids,
-                "attention_mask" => attention_mask,
-                "words_mask" => words_mask,
-                "text_lengths" => text_lengths,
-                "span_idx" => span_idx,
-                "span_mask" => span_mask,
-            ])
-            .map_err(|e| CoreError::Pii(format!("GLiNER ONNX inference failed: {e}")))?;
-
-        let logits_val = if let Some(val) = outputs.get("logits") {
-            val
-        } else if outputs.len() > 0 {
-            &outputs[0]
-        } else {
-            return Err(CoreError::Pii(
-                "GLiNER ONNX session returned no output tensors".into(),
-            ));
-        };
-        let (shape, logits) = logits_val
-            .try_extract_tensor::<f32>()
-            .map_err(|e| CoreError::Pii(format!("GLiNER logits extraction failed: {e}")))?;
-
-        let dims: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
-        let onnx_spans = decode_gliner_logits(
-            text,
-            &capped_words[..encoded.num_words],
-            labels,
-            logits,
-            &dims,
-            GLINER_CONFIDENCE_THRESHOLD,
-        )?;
-        spans.extend(onnx_spans);
 
         Ok(spans)
     }
@@ -323,7 +420,7 @@ pub fn split_words_with_offsets(text: &str) -> Vec<WordSpan<'_>> {
         .collect()
 }
 
-/// Build the 6 span-mode ONNX input tensors expected by `gliner_multi_pii-v1`.
+/// Build the 6 span-mode ONNX input tensors expected by `gliner_multi_pii-v1`, enforcing `GLINER_MAX_SEQ_LEN`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_gliner_inputs(
     tokenizer: &Tokenizer,
@@ -334,6 +431,32 @@ pub fn encode_gliner_inputs(
     ent_id: i64,
     prompt_sep_id: i64,
     max_width: usize,
+) -> CoreResult<GlinerEncodedInputs> {
+    encode_gliner_inputs_with_limit(
+        tokenizer,
+        words,
+        labels,
+        cls_id,
+        sep_id,
+        ent_id,
+        prompt_sep_id,
+        max_width,
+        GLINER_MAX_SEQ_LEN,
+    )
+}
+
+/// Build the 6 span-mode ONNX input tensors capped at an explicit `max_seq_len`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_gliner_inputs_with_limit(
+    tokenizer: &Tokenizer,
+    words: &[WordSpan<'_>],
+    labels: &[&str],
+    cls_id: i64,
+    sep_id: i64,
+    ent_id: i64,
+    prompt_sep_id: i64,
+    max_width: usize,
+    max_seq_len: usize,
 ) -> CoreResult<GlinerEncodedInputs> {
     let mut input_ids = Vec::with_capacity(words.len() * 2 + labels.len() * 4 + 8);
     let mut words_mask = Vec::with_capacity(words.len() * 2 + labels.len() * 4 + 8);
@@ -357,8 +480,8 @@ pub fn encode_gliner_inputs(
     input_ids.push(prompt_sep_id);
     words_mask.push(0);
 
-    // Reserve 1 slot for trailing [SEP] so total subword length never exceeds GLINER_MAX_SEQ_LEN.
-    let max_body_len = GLINER_MAX_SEQ_LEN.saturating_sub(1);
+    // Reserve 1 slot for trailing [SEP] so total subword length never exceeds max_seq_len.
+    let max_body_len = max_seq_len.min(GLINER_MAX_SEQ_LEN).saturating_sub(1);
     if input_ids.len() > max_body_len {
         input_ids.truncate(max_body_len);
         words_mask.truncate(max_body_len);
@@ -473,14 +596,14 @@ pub fn decode_gliner_logits(
                     best_label = Some(labels[label_idx]);
                 }
             }
-            if let Some(entity_type) = best_label {
+            if let Some(raw_label) = best_label {
                 let byte_start = words[start_w].start;
                 let byte_end = words[end_w].end;
                 if byte_start < byte_end && byte_end <= text.len() {
                     out.push(DetectedSpan {
                         start: byte_start,
                         end: byte_end,
-                        entity_type: entity_type.to_string(),
+                        entity_type: map_gliner_label_to_entity_type(raw_label),
                         text: text[byte_start..byte_end].to_string(),
                         confidence: best_score,
                         source: "gliner_onnx".to_string(),
@@ -543,9 +666,15 @@ impl NerEngine for MockNerEngine {
 
     fn detect_entities(&self, text: &str, labels: &[&str]) -> CoreResult<Vec<DetectedSpan>> {
         let mut spans = Vec::new();
-        let allow_person = labels.iter().any(|l| l.eq_ignore_ascii_case("PERSON"));
-        let allow_org = labels.iter().any(|l| l.eq_ignore_ascii_case("ORG"));
-        let allow_addr = labels.iter().any(|l| l.eq_ignore_ascii_case("ADDRESS"));
+        let allow_person = labels
+            .iter()
+            .any(|l| map_gliner_label_to_entity_type(l) == "PERSON");
+        let allow_org = labels
+            .iter()
+            .any(|l| map_gliner_label_to_entity_type(l) == "ORG");
+        let allow_addr = labels
+            .iter()
+            .any(|l| map_gliner_label_to_entity_type(l) == "ADDRESS");
 
         for (literal, entity_type, confidence) in &self.custom_entities {
             if literal.is_empty() {

@@ -61,14 +61,20 @@ export function encodeWireFrames(
   return frames;
 }
 
+export const MAX_CHUNKS_PER_TRANSFER = 256;
+export const MAX_PENDING_TRANSFERS = 32;
+export const MAX_REASSEMBLED_BYTES = 64 * 1024 * 1024;
+
 interface PendingTransfer {
   totalChunks: number;
   received: number;
+  totalBytes: number;
   slots: Array<Uint8Array | undefined>;
 }
 
 /**
- * Reassembles inbound Chrome Native Messaging WireFrames (both single and chunked).
+ * Reassembles inbound Chrome Native Messaging WireFrames (both single and chunked)
+ * with memory/DoS limits mirroring the Rust host.
  */
 export class ChunkReassembler {
   private readonly pending = new Map<string, PendingTransfer>();
@@ -84,8 +90,15 @@ export class ChunkReassembler {
     if (frame.total_chunks <= 0) {
       throw new Error("ChunkFrame total_chunks must be >= 1");
     }
+    if (frame.total_chunks > MAX_CHUNKS_PER_TRANSFER) {
+      throw new Error(`ChunkFrame total_chunks ${frame.total_chunks} exceeds max ${MAX_CHUNKS_PER_TRANSFER}`);
+    }
     if (frame.chunk_index < 0 || frame.chunk_index >= frame.total_chunks) {
       throw new Error(`Chunk index ${frame.chunk_index} out of range`);
+    }
+
+    if (!this.pending.has(frame.transfer_id) && this.pending.size >= MAX_PENDING_TRANSFERS) {
+      throw new Error(`Too many concurrent chunk transfers (max ${MAX_PENDING_TRANSFERS})`);
     }
 
     let state = this.pending.get(frame.transfer_id);
@@ -93,6 +106,7 @@ export class ChunkReassembler {
       state = {
         totalChunks: frame.total_chunks,
         received: 0,
+        totalBytes: 0,
         slots: new Array<Uint8Array | undefined>(frame.total_chunks),
       };
       this.pending.set(frame.transfer_id, state);
@@ -104,17 +118,19 @@ export class ChunkReassembler {
     }
 
     if (state.slots[frame.chunk_index] === undefined) {
-      state.slots[frame.chunk_index] = base64ToBytes(frame.data_b64);
+      const chunkBytes = base64ToBytes(frame.data_b64);
+      state.totalBytes += chunkBytes.length;
+      if (state.totalBytes > MAX_REASSEMBLED_BYTES) {
+        this.pending.delete(frame.transfer_id);
+        throw new Error(`Reassembled transfer exceeded ${MAX_REASSEMBLED_BYTES} bytes`);
+      }
+      state.slots[frame.chunk_index] = chunkBytes;
       state.received += 1;
     }
 
     if (state.received === state.totalChunks) {
       this.pending.delete(frame.transfer_id);
-      let totalLength = 0;
-      for (const slot of state.slots) {
-        if (slot) totalLength += slot.length;
-      }
-      const merged = new Uint8Array(totalLength);
+      const merged = new Uint8Array(state.totalBytes);
       let offset = 0;
       for (const slot of state.slots) {
         if (slot) {
