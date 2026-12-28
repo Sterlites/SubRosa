@@ -1,5 +1,8 @@
 import { resolve } from "node:path";
 import { defineConfig } from "vite";
+import { getBuildInfo } from "./scripts/build-info.mjs";
+
+const buildInfo = getBuildInfo();
 
 /**
  * Primary MV3 build for the ES-module service worker (`dist/background.js`)
@@ -11,6 +14,10 @@ import { defineConfig } from "vite";
  */
 export default defineConfig({
   base: "./",
+  define: {
+    __SUBROSA_BUILD_SHA__: JSON.stringify(buildInfo.commit),
+    __SUBROSA_BUILD_TIME__: JSON.stringify(buildInfo.builtAt),
+  },
   build: {
     outDir: "dist",
     emptyOutDir: true,

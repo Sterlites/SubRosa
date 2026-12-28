@@ -72,6 +72,34 @@ h2 {
   color: var(--text-muted);
 }
 
+.build-info-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 12px;
+  font-size: 10.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.build-neutral {
+  color: var(--text-muted);
+}
+
+.build-ok {
+  color: var(--ok);
+}
+
+.build-warn {
+  color: var(--warn);
+  background: rgba(210, 153, 34, 0.08);
+}
+
 .status-pill {
   font-size: 11px;
   padding: 3px 8px;

@@ -102,6 +102,8 @@ impl HostService {
                 Ok(ResponsePayload::Health(HealthPayload {
                     status: "ok".to_string(),
                     version: env!("CARGO_PKG_VERSION").to_string(),
+                    build_commit: env!("SUBROSA_BUILD_COMMIT").to_string(),
+                    build_time: env!("SUBROSA_BUILD_TIME").to_string(),
                     protocol_version: "1".to_string(),
                     uptime_secs: self.started_at.elapsed().as_secs(),
                     ner_backend: ner_backend.to_string(),
@@ -563,4 +565,18 @@ pub fn run_concurrent_native_messaging_loop<R: Read, W: Write + Send + 'static>(
         let _ = handle.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn embeds_build_commit_and_utc_timestamp() {
+        let commit = env!("SUBROSA_BUILD_COMMIT");
+        let build_time = env!("SUBROSA_BUILD_TIME");
+        assert!(!commit.is_empty(), "SUBROSA_BUILD_COMMIT must not be empty");
+        assert!(
+            build_time.ends_with(" UTC"),
+            "SUBROSA_BUILD_TIME must end with ' UTC', got: {build_time}"
+        );
+    }
 }
